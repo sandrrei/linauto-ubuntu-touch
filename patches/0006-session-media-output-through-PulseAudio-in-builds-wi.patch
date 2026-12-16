@@ -1,0 +1,276 @@
+From fbd09401c3f42959879e761525cfc5b0c20371e2 Mon Sep 17 00:00:00 2001
+From: linauto-ut <ut@localhost>
+Date: Wed, 16 Dec 2026 09:57:51 +0000
+Subject: [PATCH 6/8] session: media output through PulseAudio in builds
+ without PipeWire
+
+---
+ crates/linauto-session/Cargo.toml         |   4 +-
+ crates/linauto-session/src/audio_none.rs  |  36 -----
+ crates/linauto-session/src/audio_pulse.rs | 182 ++++++++++++++++++++++
+ crates/linauto-session/src/main.rs        |   2 +-
+ 4 files changed, 185 insertions(+), 39 deletions(-)
+ delete mode 100644 crates/linauto-session/src/audio_none.rs
+ create mode 100644 crates/linauto-session/src/audio_pulse.rs
+
+diff --git a/crates/linauto-session/Cargo.toml b/crates/linauto-session/Cargo.toml
+index fecbc26..64e97ac 100644
+--- a/crates/linauto-session/Cargo.toml
++++ b/crates/linauto-session/Cargo.toml
+@@ -8,8 +8,8 @@ rust-version.workspace = true
+ 
+ [features]
+ default = ["pipewire"]
+-# Car audio through PipeWire nodes. Without it (Ubuntu Touch, PulseAudio)
+-# the session runs without car audio and microphone.
++# Car audio through PipeWire nodes. Without it the session uses a PulseAudio
++# null sink for the media output (Ubuntu Touch); no microphone, no guidance sink.
+ pipewire = ["dep:pipewire"]
+ 
+ [dependencies]
+diff --git a/crates/linauto-session/src/audio_none.rs b/crates/linauto-session/src/audio_none.rs
+deleted file mode 100644
+index 830bc11..0000000
+--- a/crates/linauto-session/src/audio_none.rs
++++ /dev/null
+@@ -1,36 +0,0 @@
+-//! Stand-in for `audio` in builds without PipeWire: no car audio.
+-
+-use anyhow::Result;
+-use linauto_protocol::phone::PcmFormat;
+-use tokio::sync::mpsc;
+-
+-/// Same events as the PipeWire implementation; never sent here.
+-#[allow(dead_code)]
+-#[derive(Debug)]
+-pub enum AudioEvent {
+-    Pcm { channel: u8, data: Vec<u8> },
+-    SinkIdle { channel: u8 },
+-    MicWanted(bool),
+-}
+-
+-#[allow(dead_code)]
+-pub struct SinkSpec {
+-    pub channel: u8,
+-    pub stream: i32,
+-    pub format: PcmFormat,
+-}
+-
+-pub struct Audio;
+-
+-impl Audio {
+-    pub fn start(
+-        _sinks: Vec<SinkSpec>,
+-        _mic: Option<PcmFormat>,
+-        _events: mpsc::UnboundedSender<AudioEvent>,
+-        _default_state: Option<std::path::PathBuf>,
+-    ) -> Result<Self> {
+-        anyhow::bail!("built without PipeWire")
+-    }
+-
+-    pub fn mic_data(&self, _pcm: Vec<u8>) {}
+-}
+diff --git a/crates/linauto-session/src/audio_pulse.rs b/crates/linauto-session/src/audio_pulse.rs
+new file mode 100644
+index 0000000..a6ba736
+--- /dev/null
++++ b/crates/linauto-session/src/audio_pulse.rs
+@@ -0,0 +1,182 @@
++//! Car audio on systems with PulseAudio (Ubuntu Touch): a null sink takes
++//! the media output of the phone, `parec` reads its monitor. Media only:
++//! no microphone and no sink of its own for navigation. Uses the programs
++//! of `pulseaudio-utils`, so that nothing links to the sound server.
++
++use std::io::Read;
++use std::path::PathBuf;
++use std::process::{Child, Command, Stdio};
++
++use anyhow::{Context, Result};
++use linauto_protocol::ids::audio_stream;
++use linauto_protocol::phone::PcmFormat;
++use tokio::sync::mpsc;
++
++const SINK: &str = "linauto_media";
++/// A monitor delivers silence while nothing plays; after this much of it
++/// the stream to the car stops.
++const SILENCE_MS: usize = 1500;
++/// Length of one read.
++const CHUNK_MS: usize = 40;
++
++/// Events from the capture thread.
++#[allow(dead_code)]
++#[derive(Debug)]
++pub enum AudioEvent {
++    Pcm { channel: u8, data: Vec<u8> },
++    SinkIdle { channel: u8 },
++    MicWanted(bool),
++}
++
++pub struct SinkSpec {
++    pub channel: u8,
++    pub stream: i32,
++    pub format: PcmFormat,
++}
++
++pub struct Audio {
++    module: String,
++    /// Default output before the car, restored at the end.
++    previous: Option<String>,
++    state: Option<PathBuf>,
++    recorder: Child,
++    thread: Option<std::thread::JoinHandle<()>>,
++}
++
++fn pactl(args: &[&str]) -> Result<String> {
++    let o = Command::new("pactl").env("LC_ALL", "C").args(args).stdin(Stdio::null()).output().context("starting pactl")?;
++    anyhow::ensure!(o.status.success(), "pactl {}: {}", args.join(" "), String::from_utf8_lossy(&o.stderr).trim());
++    Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
++}
++
++fn default_sink() -> Option<String> {
++    let info = pactl(&["info"]).ok()?;
++    info.lines().find_map(|l| l.strip_prefix("Default Sink: ")).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
++}
++
++/// Removes sinks left behind by a session that was killed.
++fn unload_stale() {
++    let Ok(list) = pactl(&["list", "short", "modules"]) else { return };
++    for l in list.lines().filter(|l| l.split_whitespace().any(|w| w == format!("sink_name={SINK}"))) {
++        if let Some(id) = l.split_whitespace().next() {
++            let _ = pactl(&["unload-module", id]);
++        }
++    }
++}
++
++/// Streams that stayed on another output follow to the car.
++fn move_streams() {
++    let Ok(list) = pactl(&["list", "short", "sink-inputs"]) else { return };
++    for id in list.lines().filter_map(|l| l.split_whitespace().next()) {
++        if let Err(e) = pactl(&["move-sink-input", id, SINK]) {
++            log::debug!("{e:#}");
++        }
++    }
++}
++
++impl Audio {
++    pub fn start(
++        sinks: Vec<SinkSpec>,
++        _mic: Option<PcmFormat>,
++        events: mpsc::UnboundedSender<AudioEvent>,
++        default_state: Option<PathBuf>,
++    ) -> Result<Self> {
++        let s = sinks
++            .into_iter()
++            .find(|s| s.stream == audio_stream::MEDIA && s.format.bits == 16)
++            .context("the car offers no 16 bit media channel")?;
++        let (rate, channels) = (s.format.rate, s.format.channels);
++        // A killed session left its sink as the default; the file then
++        // names the real one.
++        let mut previous = default_sink().filter(|d| d != SINK);
++        if let Some(f) = &default_state {
++            match &previous {
++                Some(p) => {
++                    let _ = f.parent().map(std::fs::create_dir_all);
++                    let _ = std::fs::write(f, p);
++                }
++                None => previous = std::fs::read_to_string(f).ok().filter(|p| !p.is_empty()),
++            }
++        }
++        unload_stale();
++        let module = pactl(&[
++            "load-module",
++            "module-null-sink",
++            &format!("sink_name={SINK}"),
++            "format=s16le",
++            &format!("rate={rate}"),
++            &format!("channels={channels}"),
++            "sink_properties=device.description=Car",
++        ])?;
++        let recorder = Command::new("parec")
++            .args(["--raw", "--format=s16le", "--latency-msec=40", "--client-name=linauto"])
++            .arg(format!("--device={SINK}.monitor"))
++            .arg(format!("--rate={rate}"))
++            .arg(format!("--channels={channels}"))
++            .stdin(Stdio::null())
++            .stdout(Stdio::piped())
++            .spawn();
++        let mut recorder = match recorder {
++            Ok(r) => r,
++            Err(e) => {
++                let _ = pactl(&["unload-module", &module]);
++                return Err(e).context("starting parec");
++            }
++        };
++        let mut out = recorder.stdout.take().context("output of parec")?;
++        let channel = s.channel;
++        let chunk = rate as usize * CHUNK_MS / 1000 * channels as usize * 2;
++        let thread = std::thread::Builder::new().name("parec".into()).spawn(move || {
++            let mut buf = vec![0u8; chunk];
++            // Starts silent: the car gets a stream with the first sound.
++            let mut silent = SILENCE_MS;
++            while out.read_exact(&mut buf).is_ok() {
++                if buf.iter().all(|b| *b == 0) {
++                    if silent >= SILENCE_MS {
++                        continue;
++                    }
++                    silent += CHUNK_MS;
++                    if silent >= SILENCE_MS {
++                        let _ = events.send(AudioEvent::SinkIdle { channel });
++                        continue;
++                    }
++                } else {
++                    silent = 0;
++                }
++                if events.send(AudioEvent::Pcm { channel, data: buf.clone() }).is_err() {
++                    break;
++                }
++            }
++            log::debug!("parec ended");
++        })?;
++        let a = Audio { module, previous, state: default_state, recorder, thread: Some(thread) };
++        if a.state.is_some() {
++            if let Err(e) = pactl(&["set-default-sink", SINK]) {
++                log::warn!("default output: {e:#}");
++            }
++            move_streams();
++        }
++        log::info!("audio sink {SINK} for car channel {channel}: {rate} Hz, {channels} ch; previous output {:?}", a.previous);
++        Ok(a)
++    }
++
++    pub fn mic_data(&self, _pcm: Vec<u8>) {}
++}
++
++impl Drop for Audio {
++    fn drop(&mut self) {
++        if let (Some(_), Some(p)) = (&self.state, &self.previous) {
++            if let Err(e) = pactl(&["set-default-sink", p]) {
++                log::warn!("previous output: {e:#}");
++            }
++        }
++        let _ = self.recorder.kill();
++        let _ = self.recorder.wait();
++        if let Some(t) = self.thread.take() {
++            let _ = t.join();
++        }
++        if let Err(e) = pactl(&["unload-module", &self.module]) {
++            log::warn!("removing the car sink: {e:#}");
++        }
++    }
++}
+diff --git a/crates/linauto-session/src/main.rs b/crates/linauto-session/src/main.rs
+index 6451712..c990be4 100644
+--- a/crates/linauto-session/src/main.rs
++++ b/crates/linauto-session/src/main.rs
+@@ -3,7 +3,7 @@
+ #[cfg(feature = "pipewire")]
+ mod audio;
+ #[cfg(not(feature = "pipewire"))]
+-#[path = "audio_none.rs"]
++#[path = "audio_pulse.rs"]
+ mod audio;
+ mod bluetooth;
+ mod bus;
+-- 
+2.43.0
+

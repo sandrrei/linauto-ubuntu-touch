@@ -1,0 +1,96 @@
+From 3683915a01cf0c506847f97c6d72e363c4b7536f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 16:18:40 +0000
+Subject: [PATCH] compositor: side panel of the home window right of the
+ applications (ShowPanel)
+
+---
+ crates/linauto-compositor/src/carbus.rs |  8 ++++++++
+ crates/linauto-compositor/src/main.rs   |  2 ++
+ crates/linauto-compositor/src/state.rs  | 10 ++++++++++
+ 3 files changed, 20 insertions(+)
+
+diff --git a/crates/linauto-compositor/src/carbus.rs b/crates/linauto-compositor/src/carbus.rs
+index 448390d..d1d0a52 100644
+--- a/crates/linauto-compositor/src/carbus.rs
++++ b/crates/linauto-compositor/src/carbus.rs
+@@ -16,6 +16,8 @@ pub enum Command {
+     TypeKey(u32, bool),
+     /// Height kept free below the applications for the on-screen keyboard.
+     Keyboard(i32),
++    /// Width kept free to the right of the applications.
++    Panel(i32),
+ }
+ 
+ #[derive(Clone, Default, PartialEq)]
+@@ -90,6 +92,12 @@ impl CarIface {
+         let _ = self.commands.send(Command::Keyboard(height));
+     }
+ 
++    /// Keeps `width` logical pixels to the right of the applications free,
++    /// where the home window shows its side panel; 0 gives them back.
++    fn show_panel(&self, width: i32) {
++        let _ = self.commands.send(Command::Panel(width));
++    }
++
+     /// Sends "back" to the active application.
+     fn back(&self) {
+         let _ = self.commands.send(Command::Back);
+diff --git a/crates/linauto-compositor/src/main.rs b/crates/linauto-compositor/src/main.rs
+index 44d9dec..deeaf43 100644
+--- a/crates/linauto-compositor/src/main.rs
++++ b/crates/linauto-compositor/src/main.rs
+@@ -203,6 +203,7 @@ fn main() -> Result<()> {
+                 carbus::Command::Back => input::back(state),
+                 carbus::Command::TypeKey(code, shift) => input::type_key(state, code, shift),
+                 carbus::Command::Keyboard(height) => state.show_keyboard(height),
++                carbus::Command::Panel(width) => state.show_panel(width),
+                 carbus::Command::Activate(app, reply) => {
+                     let ok = state.activate_app(&app);
+                     let _ = reply.send(ok);
+@@ -242,6 +243,7 @@ fn main() -> Result<()> {
+         rail: std::env::var("LINAUTO_RAIL").ok().and_then(|v| v.parse().ok()).unwrap_or(0).max(0),
+         home_window: None,
+         keyboard_height: 0,
++        panel_width: 0,
+         popups: PopupManager::default(),
+         compositor_state: CompositorState::new::<State>(&dh),
+         xdg_shell_state: XdgShellState::new::<State>(&dh),
+diff --git a/crates/linauto-compositor/src/state.rs b/crates/linauto-compositor/src/state.rs
+index 5c13600..2a24574 100644
+--- a/crates/linauto-compositor/src/state.rs
++++ b/crates/linauto-compositor/src/state.rs
+@@ -114,6 +114,8 @@ pub struct State {
+     pub home_window: Option<Window>,
+     /// Height below the applications for the keyboard of the home window.
+     pub keyboard_height: i32,
++    /// Width of the side panel of the home window, right of the applications.
++    pub panel_width: i32,
+     pub popups: PopupManager,
+     pub compositor_state: CompositorState,
+     pub xdg_shell_state: XdgShellState,
+@@ -161,6 +163,7 @@ impl State {
+         area.size.w -= rail;
+         if self.home_window.is_some() {
+             area.size.h -= self.keyboard_height.clamp(0, area.size.h / 2);
++            area.size.w -= self.panel_width.clamp(0, area.size.w / 2);
+         }
+         area
+     }
+@@ -180,6 +183,13 @@ impl State {
+         }
+     }
+ 
++    pub fn show_panel(&mut self, width: i32) {
++        if self.panel_width != width {
++            self.panel_width = width;
++            self.arrange_windows();
++        }
++    }
++
+     /// The windows shown, without the home window.
+     fn shown(&self) -> impl DoubleEndedIterator<Item = &Window> {
+         self.space.elements().filter(|w| Some(*w) != self.home_window.as_ref())
+-- 
+2.43.0
+

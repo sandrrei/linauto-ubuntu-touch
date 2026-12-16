@@ -1,0 +1,24 @@
+# made by build.sh and get-libs.py
+/bin/
+/libs/
+/qt/
+/gl/lib/
+/gl/dri/
+/gl/egl/
+/gl/fallback/
+/gl/*.so
+/licenses/
+/build/
+__pycache__/
+# made on the phone
+/run/
+/extra/
+/extra-gl/
+/*.conf
+/report.txt
+# recordings of the car connection: contain the identity of the car and keys
+/car-*.tar.gz
+/results*
+*.pem
+*.crt
+*.key

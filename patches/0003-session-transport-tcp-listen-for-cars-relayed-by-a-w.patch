@@ -1,0 +1,92 @@
+From 264d5d83d59b3ea09402fb11874607e1675ffff2 Mon Sep 17 00:00:00 2001
+From: linauto-ut <ut@localhost>
+Date: Wed, 16 Dec 2026 09:22:09 +0000
+Subject: [PATCH 3/8] session: transport tcp-listen for cars relayed by a
+ wireless bridge
+
+---
+ crates/linauto-session/src/config.rs |  3 +++
+ crates/linauto-session/src/main.rs   | 33 ++++++++++++++++++++++++++++
+ data/session.toml                    |  4 ++++
+ 3 files changed, 40 insertions(+)
+
+diff --git a/crates/linauto-session/src/config.rs b/crates/linauto-session/src/config.rs
+index a6e2bf0..0380922 100644
+--- a/crates/linauto-session/src/config.rs
++++ b/crates/linauto-session/src/config.rs
+@@ -76,6 +76,9 @@ pub struct Peer {
+ pub enum Transport {
+     /// Development transport: connect to a head unit listening on TCP.
+     Tcp { address: String },
++    /// Wireless cars: wait on a local address for a bridge that has joined
++    /// the Wi-Fi of the car and relays its TCP connection.
++    TcpListen { address: std::net::SocketAddr },
+     /// USB accessory mode: the gadget service hands over the endpoints.
+     Usb {
+         #[serde(default = "default_usbd_socket")]
+diff --git a/crates/linauto-session/src/main.rs b/crates/linauto-session/src/main.rs
+index e756358..6451712 100644
+--- a/crates/linauto-session/src/main.rs
++++ b/crates/linauto-session/src/main.rs
+@@ -297,10 +297,43 @@ async fn run(cfg: Config, opts: Options) -> Result<()> {
+             let (rd, wr) = transport::tcp(address).await?;
+             session(&cfg, &opts, &mut sh, rd, wr, None, false, format!("transport tcp {address}")).await
+         }
++        Transport::TcpListen { address } => listen_service(&cfg, &opts, &mut sh, *address).await,
+         Transport::Usb { socket } => usb_service(&cfg, &opts, &mut sh, socket).await,
+     }
+ }
+ 
++/// Serves cars that a bridge relays to a local TCP address, one after the
++/// other.
++async fn listen_service(cfg: &Config, opts: &Options, sh: &mut Shared, address: std::net::SocketAddr) -> Result<()> {
++    anyhow::ensure!(address.ip().is_loopback(), "tcp-listen: {address} is not a loopback address");
++    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
++    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
++    let listener = tokio::net::TcpListener::bind(address).await.with_context(|| format!("listening on {address}"))?;
++    log::info!("waiting for a car on {address}");
++    loop {
++        let (s, peer) = tokio::select! {
++            r = listener.accept() => r?,
++            _ = sigterm.recv() => return Ok(()),
++            _ = sigint.recv() => return Ok(()),
++        };
++        sh.note_lock_state();
++        if !sh.gate_open(cfg) {
++            log::info!("car refused: the phone was not unlocked yet");
++            continue;
++        }
++        s.set_nodelay(true)?;
++        log::info!("car connected through {peer}");
++        let (rd, wr) = s.into_split();
++        if let Err(e) = session(cfg, opts, sh, Box::new(rd), Box::new(wr), None, false, format!("transport tcp-listen {address}")).await {
++            log::warn!("session ended: {e:#}");
++        }
++        if opts.duration.is_some() {
++            return Ok(());
++        }
++        log::info!("waiting for a car on {address}");
++    }
++}
++
+ /// Serves cars that the gadget service hands over, one after the other.
+ async fn usb_service(cfg: &Config, opts: &Options, sh: &mut Shared, socket: &std::path::Path) -> Result<()> {
+     use linauto_ipc::usbd::{FromUsbd, ToUsbd};
+diff --git a/data/session.toml b/data/session.toml
+index 4fbc3a8..00a04f1 100644
+--- a/data/session.toml
++++ b/data/session.toml
+@@ -26,6 +26,10 @@ kind = "usb"
+ # socket = "/run/linauto/usbd.sock"
+ # kind = "tcp"
+ # address = "127.0.0.1:5000"
++# tcp-listen: wireless cars, a bridge relays the connection of the car to
++# this loopback address
++# kind = "tcp-listen"
++# address = "127.0.0.1:5288"
+ 
+ [video]
+ # compositor: car user interface; test-pattern: built-in moving picture
+-- 
+2.43.0
+

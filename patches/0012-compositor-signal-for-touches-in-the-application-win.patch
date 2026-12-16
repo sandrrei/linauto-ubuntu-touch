@@ -1,0 +1,201 @@
+From 3f0fa2c179c1fb52d7208f8f170419d3422b745d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 17:07:52 +0000
+Subject: [PATCH] compositor: signal for touches in the application, windows
+ that open behind (OpenInBackground); hu-sim: swipe
+
+---
+ crates/linauto-compositor/src/carbus.rs | 19 ++++++++++++++++++
+ crates/linauto-compositor/src/input.rs  |  5 +++--
+ crates/linauto-compositor/src/main.rs   |  2 ++
+ crates/linauto-compositor/src/state.rs  |  7 +++++++
+ crates/linauto-hu-sim/src/main.rs       | 26 +++++++++++++++++++++++++
+ 5 files changed, 57 insertions(+), 2 deletions(-)
+
+diff --git a/crates/linauto-compositor/src/carbus.rs b/crates/linauto-compositor/src/carbus.rs
+index d1d0a52..b0fa612 100644
+--- a/crates/linauto-compositor/src/carbus.rs
++++ b/crates/linauto-compositor/src/carbus.rs
+@@ -18,6 +18,8 @@ pub enum Command {
+     Keyboard(i32),
+     /// Width kept free to the right of the applications.
+     Panel(i32),
++    /// Keeps the next window of this process in the background.
++    Background(i32),
+ }
+ 
+ #[derive(Clone, Default, PartialEq)]
+@@ -34,6 +36,7 @@ struct Windows {
+ enum Event {
+     HomeRequested,
+     Key(u32),
++    AppTouched,
+ }
+ 
+ /// Publishes the window list and events; cheap to call from the
+@@ -63,6 +66,11 @@ impl Publisher {
+         let _ = self.events.send(Event::HomeRequested);
+     }
+ 
++    /// A finger was lifted that had touched the application area.
++    pub fn app_touched(&self) {
++        let _ = self.events.send(Event::AppTouched);
++    }
++
+     /// A key of the car without a meaning in the compositor.
+     pub fn key(&self, code: u32) {
+         let _ = self.events.send(Event::Key(code));
+@@ -98,6 +106,12 @@ impl CarIface {
+         let _ = self.commands.send(Command::Panel(width));
+     }
+ 
++    /// The first window of process `pid` opens hidden, behind the active
++    /// application. To be called before the process opens it.
++    fn open_in_background(&self, pid: i32) {
++        let _ = self.commands.send(Command::Background(pid));
++    }
++
+     /// Sends "back" to the active application.
+     fn back(&self) {
+         let _ = self.commands.send(Command::Back);
+@@ -142,6 +156,10 @@ impl CarIface {
+     #[zbus(signal)]
+     async fn home_requested(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+ 
++    /// The active application was touched (sent when the finger is lifted).
++    #[zbus(signal)]
++    async fn app_touched(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
++
+     /// A key of the car that the compositor does not handle (Android key
+     /// code), on press.
+     #[zbus(signal)]
+@@ -173,6 +191,7 @@ pub fn start() -> (Publisher, channel::Channel<Command>) {
+                         let res = match ev {
+                             Some(Event::HomeRequested) => CarIface::home_requested(iref.signal_emitter()).await,
+                             Some(Event::Key(code)) => CarIface::key(iref.signal_emitter(), code).await,
++                            Some(Event::AppTouched) => CarIface::app_touched(iref.signal_emitter()).await,
+                             None => break,
+                         };
+                         if let Err(e) = res {
+diff --git a/crates/linauto-compositor/src/input.rs b/crates/linauto-compositor/src/input.rs
+index 9101778..82b61e2 100644
+--- a/crates/linauto-compositor/src/input.rs
++++ b/crates/linauto-compositor/src/input.rs
+@@ -66,8 +66,9 @@ pub fn touch(state: &mut State, action: TouchAction, id: u32, x: f32, y: f32) {
+             touch.motion(state, focus, &MotionEvent { slot, location: pos, time: t });
+         }
+         TouchAction::Up => {
+-            if !state.touch_slots.iter().any(|s| s.0 == id) {
+-                return;
++            let Some(start) = state.touch_slots.iter().find(|s| s.0 == id).map(|s| s.1) else { return };
++            if state.active_surface().is_some() && state.app_area().to_f64().contains(start) {
++                state.bus.app_touched();
+             }
+             touch.up(state, &UpEvent { slot, serial: SERIAL_COUNTER.next_serial(), time: t });
+             state.touch_slots.retain(|s| s.0 != id);
+diff --git a/crates/linauto-compositor/src/main.rs b/crates/linauto-compositor/src/main.rs
+index deeaf43..e1084ac 100644
+--- a/crates/linauto-compositor/src/main.rs
++++ b/crates/linauto-compositor/src/main.rs
+@@ -204,6 +204,7 @@ fn main() -> Result<()> {
+                 carbus::Command::TypeKey(code, shift) => input::type_key(state, code, shift),
+                 carbus::Command::Keyboard(height) => state.show_keyboard(height),
+                 carbus::Command::Panel(width) => state.show_panel(width),
++                carbus::Command::Background(pid) => state.background.push(pid),
+                 carbus::Command::Activate(app, reply) => {
+                     let ok = state.activate_app(&app);
+                     let _ = reply.send(ok);
+@@ -244,6 +245,7 @@ fn main() -> Result<()> {
+         home_window: None,
+         keyboard_height: 0,
+         panel_width: 0,
++        background: Vec::new(),
+         popups: PopupManager::default(),
+         compositor_state: CompositorState::new::<State>(&dh),
+         xdg_shell_state: XdgShellState::new::<State>(&dh),
+diff --git a/crates/linauto-compositor/src/state.rs b/crates/linauto-compositor/src/state.rs
+index 2a24574..1111cb8 100644
+--- a/crates/linauto-compositor/src/state.rs
++++ b/crates/linauto-compositor/src/state.rs
+@@ -116,6 +116,8 @@ pub struct State {
+     pub keyboard_height: i32,
+     /// Width of the side panel of the home window, right of the applications.
+     pub panel_width: i32,
++    /// Processes whose first window opens hidden.
++    pub background: Vec<i32>,
+     pub popups: PopupManager,
+     pub compositor_state: CompositorState,
+     pub xdg_shell_state: XdgShellState,
+@@ -569,6 +571,11 @@ impl XdgShellHandler for State {
+         let window = Window::new_wayland_window(surface);
+         if is_home {
+             self.home_window = Some(window.clone());
++        } else if let Some(i) = self.client_pid(&window).and_then(|p| self.background.iter().position(|b| *b == p)) {
++            self.background.remove(i);
++            self.hidden.insert(0, window);
++            self.publish_windows();
++            return;
+         }
+         self.activate(window);
+     }
+diff --git a/crates/linauto-hu-sim/src/main.rs b/crates/linauto-hu-sim/src/main.rs
+index 588178b..6962586 100644
+--- a/crates/linauto-hu-sim/src/main.rs
++++ b/crates/linauto-hu-sim/src/main.rs
+@@ -50,6 +50,10 @@ impl Conn {
+ #[derive(Debug, Clone)]
+ enum Action {
+     Tap(u32, u32),
++    /// From one point to another within a quarter of a second.
++    Swipe(u32, u32, u32, u32),
++    /// One touch event (a part of a swipe).
++    Touch(i32, u32, u32),
+     Key(u32),
+     Night(bool),
+     Driving(i32),
+@@ -72,6 +76,11 @@ fn parse_action(s: &str) -> Result<(f64, Action)> {
+             let (x, y) = arg.split_once(',').context("tap needs x,y")?;
+             Action::Tap(x.parse()?, y.parse()?)
+         }
++        "swipe" => {
++            let v: Vec<u32> = arg.split(',').map(|n| n.parse()).collect::<Result<_, _>>()?;
++            anyhow::ensure!(v.len() == 4, "swipe needs x1,y1,x2,y2");
++            Action::Swipe(v[0], v[1], v[2], v[3])
++        }
+         "key" => Action::Key(arg.parse()?),
+         "night" => Action::Night(arg == "1" || arg == "on"),
+         "driving" => Action::Driving(arg.parse()?),
+@@ -218,6 +227,21 @@ fn main() -> Result<()> {
+     let mut video = video_out.map(File::create).transpose()?;
+     let mut audio: HashMap<u8, File> = HashMap::new();
+     let mut counts: HashMap<u8, (u64, u64)> = HashMap::new();
++    // A swipe becomes separate touch events.
++    let mut script: Vec<(f64, Action)> = script
++        .into_iter()
++        .flat_map(|(t, a)| match a {
++            Action::Swipe(x1, y1, x2, y2) => (0..=13u32)
++                .map(|i| {
++                    let at = |a: u32, b: u32| (a as i64 + (b as i64 - a as i64) * i.min(12) as i64 / 12) as u32;
++                    let kind = if i == 0 { touch_action::DOWN } else if i == 13 { touch_action::UP } else { touch_action::MOVED };
++                    (t + i as f64 * 0.025, Action::Touch(kind, at(x1, x2), at(y1, y2)))
++                })
++                .collect(),
++            a => vec![(t, a)],
++        })
++        .collect();
++    script.sort_by(|a, b| a.0.total_cmp(&b.0));
+     let mut next_action = 0;
+     let mut mic_on = false;
+     let mut mic_sample = 0u64;
+@@ -318,6 +342,8 @@ fn main() -> Result<()> {
+                     hu.send_touch(touch_action::DOWN, x, y)?;
+                     hu.send_touch(touch_action::UP, x, y)?;
+                 }
++                Action::Touch(a, x, y) => hu.send_touch(a, x, y)?,
++                Action::Swipe(..) => {}
+                 Action::Key(k) => {
+                     hu.send_key(k, true)?;
+                     hu.send_key(k, false)?;
+-- 
+2.43.0
+

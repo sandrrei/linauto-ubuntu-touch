@@ -1,0 +1,811 @@
+#!/usr/bin/env python3
+"""felix-aa-wireless: phone side of wireless Android Auto on Ubuntu Touch.
+
+1. Connect by Bluetooth RFCOMM to the head unit's Android Auto wireless
+   service (UUID 4de17a00-52cb-11e6-bdf4-0800200c9a66).
+2. Wi-Fi handshake: the head unit sends WifiStartRequest (its IP and TCP
+   port), we ask for WifiInfoRequest, it answers WifiInfoResponse (SSID, key,
+   BSSID).
+3. Join that Wi-Fi with nmcli (never the default route, so mobile data stays).
+4. Open TCP to the head unit and relay it to the Android Auto head unit
+   server in Waydroid (192.168.240.112:5277), like aa-relay.py.
+
+Framing on RFCOMM: 2-byte big-endian payload length, 2-byte big-endian
+message id, protobuf payload (as in WirelessAndroidAutoDongle / aa-proxy-rs).
+
+Usage (on the Fold, radio already paired):
+  sudo felix-aa-wireless --device AA:BB:CC:DD:EE:FF
+  sudo felix-aa-wireless --device AA:BB:CC:DD:EE:FF --channel 8   # raw RFCOMM, no BlueZ profile
+"""
+import argparse
+import os
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+AA_UUID = "4de17a00-52cb-11e6-bdf4-0800200c9a66"
+PROFILE_PATH = "/org/felix/aawireless"
+CON_NAME = "felix-aa-headunit"
+
+WIFI_START_REQUEST = 1
+WIFI_INFO_REQUEST = 2
+WIFI_INFO_RESPONSE = 3
+WIFI_VERSION_REQUEST = 4
+WIFI_VERSION_RESPONSE = 5
+WIFI_CONNECT_STATUS = 6
+WIFI_START_RESPONSE = 7
+MSG_NAMES = {1: "WifiStartRequest", 2: "WifiInfoRequest", 3: "WifiInfoResponse",
+             4: "WifiVersionRequest", 5: "WifiVersionResponse",
+             6: "WifiConnectStatus", 7: "WifiStartResponse"}
+SECURITY = {0: "UNKNOWN", 1: "OPEN", 2: "WEP_64", 3: "WEP_128", 4: "WPA_PERSONAL",
+            8: "WPA2_PERSONAL", 12: "WPA_WPA2_PERSONAL", 13: "WPA_ENTERPRISE",
+            14: "WPA2_ENTERPRISE", 15: "WPA_WPA2_ENTERPRISE"}
+
+busy = threading.Lock()
+DEBUG = False
+current = {}          # sockets of the running session, for a clean stop
+
+
+def log(*a):
+    print(time.strftime("%T"), *a, flush=True)
+
+
+# ---- minimal protobuf (varint + length-delimited only) ----
+
+def _varint(n):
+    n &= (1 << 64) - 1
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def pb_encode(fields):
+    out = bytearray()
+    for num, val in fields:
+        if isinstance(val, int):
+            out += _varint(num << 3) + _varint(val)
+        else:
+            if isinstance(val, str):
+                val = val.encode()
+            out += _varint((num << 3) | 2) + _varint(len(val)) + val
+    return bytes(out)
+
+
+def pb_decode(buf):
+    fields, i = {}, 0
+
+    def rd_varint():
+        nonlocal i
+        shift = val = 0
+        while True:
+            b = buf[i]
+            i += 1
+            val |= (b & 0x7F) << shift
+            shift += 7
+            if not b & 0x80:
+                return val
+    while i < len(buf):
+        key = rd_varint()
+        num, wt = key >> 3, key & 7
+        if wt == 0:
+            fields[num] = rd_varint()
+        elif wt == 2:
+            n = rd_varint()
+            fields[num] = bytes(buf[i:i + n])
+            i += n
+        elif wt == 5:
+            fields[num] = buf[i:i + 4]
+            i += 4
+        elif wt == 1:
+            fields[num] = buf[i:i + 8]
+            i += 8
+        else:
+            raise ValueError("unsupported wire type %d" % wt)
+    return fields
+
+
+def pb_fields(buf):
+    """All fields in order, repeated ones kept (for logging)."""
+    out, i = [], 0
+    try:
+        while i < len(buf):
+            key, i = _rv(buf, i)
+            num, wt = key >> 3, key & 7
+            if wt == 0:
+                v, i = _rv(buf, i)
+            elif wt == 2:
+                n, i = _rv(buf, i)
+                v = bytes(buf[i:i + n])
+                i += n
+                try:
+                    v = v.decode()
+                except UnicodeDecodeError:
+                    v = "0x" + v.hex()
+            elif wt == 5:
+                v, i = "0x" + buf[i:i + 4].hex(), i + 4
+            elif wt == 1:
+                v, i = "0x" + buf[i:i + 8].hex(), i + 8
+            else:
+                out.append(("?", "wire type %d at %d" % (wt, i)))
+                break
+            out.append((num, v))
+    except IndexError:
+        out.append(("?", "truncated"))
+    return out
+
+
+def _rv(buf, i):
+    shift = val = 0
+    while True:
+        b = buf[i]
+        i += 1
+        val |= (b & 0x7F) << shift
+        shift += 7
+        if not b & 0x80:
+            return val, i
+
+
+def s(v):
+    return v.decode(errors="replace") if isinstance(v, bytes) else str(v)
+
+
+# ---- RFCOMM message I/O (works on a raw fd or a socket) ----
+
+class Chan:
+    def __init__(self, fd):
+        self.fd = fd
+        self.lock = threading.Lock()
+        os.set_blocking(fd, True)  # BlueZ hands over a non-blocking fd
+
+    def read(self, n):
+        buf = b""
+        while len(buf) < n:
+            d = os.read(self.fd, n - len(buf))
+            if not d:
+                raise EOFError("RFCOMM closed")
+            buf += d
+        return buf
+
+    def write(self, data):
+        while data:
+            data = data[os.write(self.fd, data):]
+
+    def recv_msg(self):
+        length, mid = struct.unpack(">HH", self.read(4))
+        payload = self.read(length) if length else b""
+        log("BT <- %s (%d) %d bytes" % (MSG_NAMES.get(mid, "?"), mid, length))
+        if payload and DEBUG:
+            log("   hex %s" % payload.hex())
+        return mid, payload
+
+    def send_msg(self, mid, payload=b""):
+        log("BT -> %s (%d) %d bytes" % (MSG_NAMES.get(mid, "?"), mid, len(payload)))
+        self.write(struct.pack(">HH", len(payload), mid) + payload)
+
+    def close(self):
+        # close once: the session thread and a stop can both get here, and a
+        # second os.close() could hit an fd number already reused (e.g. by
+        # nmcli's pipes: EBADF in subprocess)
+        with self.lock:
+            fd, self.fd = self.fd, -1
+        if fd >= 0:
+            # shut the RFCOMM socket down first: a thread blocked in read()
+            # (bt_listen) keeps it alive after close() otherwise, and the
+            # radio then sees the old Android Auto channel as still open
+            try:
+                s = socket.socket(fileno=os.dup(fd))
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                finally:
+                    s.close()
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+# ---- Wi-Fi ----
+
+def nmcli(*a, check=True):
+    r = subprocess.run(["nmcli"] + list(a), capture_output=True, text=True)
+    if check and r.returncode:
+        raise RuntimeError("nmcli %s: %s" % (" ".join(a[:3]), (r.stderr or r.stdout).strip()))
+    return r.stdout.strip()
+
+
+def wifi_ip(ifname):
+    for line in nmcli("-g", "IP4.ADDRESS", "dev", "show", ifname, check=False).splitlines():
+        if line.strip():
+            return line.split("/")[0].strip()
+    return None
+
+
+def join_wifi(args, ssid, key, bssid):
+    if args.no_wifi:
+        log("--no-wifi: skipping nmcli")
+        return wifi_ip(args.ifname) if not args.dry_run else "127.0.0.1"
+    nmcli("con", "delete", CON_NAME, check=False)
+    cmd = ["con", "add", "type", "wifi", "ifname", args.ifname, "con-name", CON_NAME,
+           "ssid", ssid, "autoconnect", "no", "802-11-wireless.hidden", "yes",
+           "ipv4.method", "auto", "ipv4.never-default", "yes", "ipv6.method", "ignore",
+           # the radio's hotspot has no internet: do not take its DNS server
+           # either (192.168.43.1), or name lookups fail when mobile data is
+           # re-set up after a call (2G fallback) while Android Auto runs
+           "ipv4.ignore-auto-dns", "yes"]
+    # the radio sometimes reports BSSID 00:00:00:00:00:00 (after its reboot):
+    # pinning that would never match the access point
+    if bssid and bssid.replace(":", "").strip("0"):
+        cmd += ["802-11-wireless.bssid", bssid]
+    if key:
+        cmd += ["wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.psk", key]
+    nmcli(*cmd)
+    log("joining Wi-Fi %r on %s ..." % (ssid, args.ifname))
+    nmcli("--wait", "40", "con", "up", CON_NAME)
+    # Wi-Fi power saving with the screen off (felix-wifi-suspend) gave audio
+    # cuts in the car: keep it off on the head unit's link
+    try:
+        subprocess.run(["/usr/libexec/felix/felix-wifi-suspend", "--off"],
+                       capture_output=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    for _ in range(20):
+        ip = wifi_ip(args.ifname)
+        if ip:
+            log("Wi-Fi up, our IP %s" % ip)
+            return ip
+        time.sleep(0.5)
+    raise RuntimeError("no IPv4 address on %s" % args.ifname)
+
+
+# ---- TCP relay ----
+
+def pipe(a, b, tag, done, counts=None):
+    n = 0
+    why = "?"
+    try:
+        while True:
+            try:
+                d = a.recv(65536)
+            except OSError as e:
+                why = "read error from %s: %s" % (tag.split("->")[0], e)
+                break
+            if not d:
+                why = "closed by %s" % tag.split("->")[0]
+                break
+            try:
+                b.sendall(d)
+            except OSError as e:
+                why = "write error to %s: %s" % (tag.split("->")[1], e)
+                break
+            n += len(d)
+            if counts is not None:
+                counts[tag] = n
+    finally:
+        log("%s stopped after %d bytes (%s)" % (tag, n, why if not done.is_set() else "other side ended"))
+        for x in (a, b):
+            try:
+                x.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        done.set()
+
+
+def connect_hu(ip, port, local_ip, tries=15):
+    for i in range(tries):
+        try:
+            hu = socket.socket()
+            if local_ip:
+                hu.bind((local_ip, 0))
+            hu.settimeout(5)
+            hu.connect((ip, port))
+            hu.settimeout(None)
+            # When the car is switched off the radio and its Wi-Fi vanish
+            # without closing TCP: without keepalive the session stayed
+            # "running" for hours, and the next drive's connection was dropped.
+            # Now a dead link is noticed within ~15 s.
+            hu.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            hu.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 5)
+            hu.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 2)
+            hu.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+            hu.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, 15000)
+            return hu
+        except OSError as e:
+            log("TCP to head unit %s:%d failed (%s), retry %d" % (ip, port, e, i + 1))
+            hu.close()
+            time.sleep(1)
+    raise RuntimeError("head unit TCP %s:%d not reachable" % (ip, port))
+
+
+def wifi_down(args):
+    if not args.no_wifi:
+        nmcli("con", "down", CON_NAME, check=False)
+        log("left the head unit Wi-Fi")
+
+
+def end_session(args):
+    """Close the running session: TCP, the radio's Wi-Fi, then RFCOMM.
+    ZLink5 still refuses new sessions after a phone-side stop (even after
+    stopping AA's head unit server first) until it is reopened; a session
+    ended on the radio side reconnects fine."""
+    for k in ("hu", "wd"):
+        x = current.get(k)
+        if x:
+            try:
+                x.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            log("TCP %s closed" % ("to head unit" if k == "hu" else "to Waydroid"))
+    wifi_down(args)
+    chan = current.pop("chan", None)
+    if chan:
+        chan.close()
+        log("RFCOMM closed")
+
+
+# Android Auto cold start (Waydroid just booted, head unit server just
+# started, first connection of the session) can take 15-20 s before it answers
+# the radio; 10 s killed it in the middle of that.
+AA_SILENT_SECS = 30
+
+
+def relay(hu, wd_addr, args=None):
+    for i in range(10):
+        try:
+            wd = socket.create_connection(wd_addr, timeout=5)
+            break
+        except OSError as e:
+            log("Waydroid %s:%d: %s (head unit server started?), retry %d" % (wd_addr + (e, i + 1)))
+            time.sleep(1)
+    else:
+        hu.close()
+        raise RuntimeError("Android Auto head unit server not reachable in Waydroid: "
+                           "Android Auto settings > menu > Start head unit server")
+    wd.settimeout(None)
+    current["hu"], current["wd"] = hu, wd
+    current["done"] = done = threading.Event()
+    for x in (hu, wd):
+        x.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    log("relay head unit <-> Waydroid %s:%d running" % wd_addr)
+    counts = {"HU->AA": 0, "AA->HU": 0}
+    threading.Thread(target=pipe, args=(hu, wd, "HU->AA", done, counts), daemon=True).start()
+    threading.Thread(target=pipe, args=(wd, hu, "AA->HU", done, counts), daemon=True).start()
+    # Android Auto stuck (seen after hours with the screen off): the radio
+    # sends, Android Auto answers nothing and the radio retries in a loop.
+    # Restart it so the next attempt gets a working head unit server.
+    if not done.wait(AA_SILENT_SECS) and counts["AA->HU"] == 0 and counts["HU->AA"] > 0:
+        log("Android Auto sent nothing in %d s: restarting it" % AA_SILENT_SECS)
+        try:
+            waydroid("am", "force-stop", "com.google.android.projection.gearhead")
+        except (OSError, subprocess.SubprocessError) as e:
+            log("force-stop: %s" % e)
+    done.wait()
+    time.sleep(0.2)
+    for k in ("hu", "wd", "done"):
+        current.pop(k, None)
+    hu.close()
+    wd.close()
+
+
+# ---- Android Auto head unit server in Waydroid ----
+
+HU_SERVICE = ("com.google.android.projection.gearhead/"
+              ".companion.DeveloperHeadUnitNetworkService")
+
+
+def waydroid(*a):
+    return subprocess.run(["waydroid", "shell", "--"] + list(a),
+                          capture_output=True, text=True, timeout=20)
+
+
+def wake_android(args):
+    """felix-waydroid-power puts Android to sleep (and Doze) with the screen
+    off; wake it so Android Auto answers the head unit."""
+    if not getattr(args, "start_server", False):
+        return
+    try:
+        waydroid("input", "keyevent", "KEYCODE_WAKEUP")
+        waydroid("dumpsys", "deviceidle", "unforce")
+    except (OSError, subprocess.SubprocessError) as e:
+        log("could not wake Android: %s" % e)
+
+
+def waydroid_running():
+    try:
+        r = subprocess.run(["waydroid", "status"], capture_output=True, text=True, timeout=10)
+        return "RUNNING" in r.stdout.split("Session:", 1)[-1].splitlines()[0]
+    except (OSError, subprocess.SubprocessError, IndexError):
+        return False
+
+
+def start_waydroid_session():
+    """Start the Waydroid session for the phone user (after a reboot it only
+    starts when Waydroid is opened). Waits up to 60 s for Android."""
+    import pwd
+    try:
+        pw = pwd.getpwnam("phablet")
+    except KeyError:
+        return False
+    env = dict(os.environ, HOME=pw.pw_dir, XDG_RUNTIME_DIR="/run/user/%d" % pw.pw_uid,
+               WAYLAND_DISPLAY="wayland-0",
+               DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/%d/bus" % pw.pw_uid)
+    log("Waydroid is not running: starting its session")
+    try:
+        subprocess.Popen(["runuser", "-u", "phablet", "--", "waydroid", "session", "start"],
+                         env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except OSError as e:
+        log("could not start Waydroid: %s" % e)
+        return False
+    for _ in range(30):
+        time.sleep(2)
+        if waydroid_running():
+            time.sleep(8)       # let Android finish booting its services
+            return True
+    log("Waydroid did not start within 60 s")
+    return False
+
+
+def _ensure_hu_server(args, quiet=False):
+    """Start AA's developer head unit server (port 5277) if it is not running,
+    and check that it really started. Checked with dumpsys, never by opening
+    5277 (that starts an AA session). Starts Waydroid first if needed (not in
+    the quiet check)."""
+    if not getattr(args, "start_server", False):
+        return True
+    if not waydroid_running() and (quiet or not start_waydroid_session()):
+        return False
+
+    def running():
+        r = waydroid("dumpsys", "activity", "services", "com.google.android.projection.gearhead")
+        return "DeveloperHeadUnitNetworkService" in r.stdout
+
+    try:
+        if running():
+            if not quiet:
+                log("head unit server already running")
+            return True
+        log("starting Android Auto head unit server in Waydroid")
+        for attempt in range(3):
+            r = waydroid("am", "start-foreground-service", "-n", HU_SERVICE)
+            if r.returncode or "Error" in r.stdout + r.stderr:
+                log("start-foreground-service: %s" % (r.stdout + r.stderr).strip())
+                waydroid("am", "startservice", "-n", HU_SERVICE)
+            for _ in range(5):
+                time.sleep(1)
+                if running():
+                    log("head unit server running")
+                    return True
+            log("head unit server not running yet (attempt %d)" % (attempt + 1))
+        log("head unit server did not start: open Android Auto once in Waydroid")
+        return False
+    except (OSError, subprocess.SubprocessError) as e:
+        log("could not start head unit server: %s" % e)
+        return False
+
+
+hu_lock = threading.Lock()
+
+
+def ensure_hu_server(args, quiet=False):
+    # one check at a time: the Bluetooth event and the RFCOMM session both call it
+    with hu_lock:
+        return _ensure_hu_server(args, quiet)
+
+
+def version_reply(args, f):
+    mode = getattr(args, "version_reply", "echo")
+    if mode == "echo":
+        return pb_encode([(1, f.get(1, 1)), (2, f.get(2, 0))])
+    if mode == "status":
+        return pb_encode([(1, 0)])
+    return b""
+
+
+# ---- one session ----
+
+def session(chan, args):
+    if not busy.acquire(blocking=False):
+        # The head unit only opens a new RFCOMM connection when its previous
+        # session is gone (car switched off and on again), so the session we
+        # still have is stale: end it and take the new one.
+        log("new RFCOMM connection while a session is still marked running: ending the old one")
+        for k in ("hu", "wd"):
+            x = current.get(k)
+            if x:
+                try:
+                    x.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+        old_chan = current.get("chan")
+        if old_chan is not None and old_chan is not chan:
+            old_chan.close()
+        if not busy.acquire(timeout=15):
+            log("old session did not end, dropping the new RFCOMM connection")
+            chan.close()
+            return
+    current["chan"] = chan
+    joined = False
+    try:
+        wake_android(args)
+        ensure_hu_server(args)
+        hu_ip = hu_port = None
+        while True:
+            mid, payload = chan.recv_msg()
+            f = pb_decode(payload) if payload else {}
+            if mid == WIFI_START_REQUEST:
+                hu_ip, hu_port = s(f.get(1, b"")), int(f.get(2, 0))
+                log("head unit wants TCP at %s:%d" % (hu_ip, hu_port))
+                chan.send_msg(WIFI_INFO_REQUEST)
+            elif mid == WIFI_INFO_RESPONSE:
+                ssid, key, bssid = s(f.get(1, b"")), s(f.get(2, b"")), s(f.get(3, b""))
+                log("Wi-Fi ssid=%r bssid=%s security=%s ap_type=%s key=%s" % (
+                    ssid, bssid, SECURITY.get(f.get(4), f.get(4)), f.get(5),
+                    "<%d chars>" % len(key) if key else "none"))
+                break
+            elif mid == WIFI_VERSION_REQUEST:
+                log("version request fields: %r" % pb_fields(payload))
+                chan.send_msg(WIFI_VERSION_RESPONSE, version_reply(args, f))
+            else:
+                log("unhandled message %d fields: %r" % (mid, pb_fields(payload)))
+        if not hu_ip:
+            raise RuntimeError("WifiInfoResponse before WifiStartRequest")
+        joined = True
+        my_ip = join_wifi(args, ssid, key, bssid)
+        chan.send_msg(WIFI_START_RESPONSE, pb_encode([(1, my_ip or ""), (2, hu_port), (3, 0)]))
+        hu = connect_hu(hu_ip, hu_port, None if args.no_wifi else my_ip)
+        log("TCP to head unit %s:%d connected" % (hu_ip, hu_port))
+        chan.send_msg(WIFI_CONNECT_STATUS, pb_encode([(1, 0)]))
+        # keep reading RFCOMM in the background (log only); the head unit may
+        # drop the session if Bluetooth closes while Android Auto runs
+        threading.Thread(target=bt_listen, args=(chan, args), daemon=True).start()
+        relay(hu, args.waydroid)
+        log("session ended")
+    except Exception as e:
+        log("session failed: %s" % e)
+    finally:
+        current.pop("chan", None)
+        chan.close()
+        if joined:
+            wifi_down(args)
+        busy.release()
+
+
+def bt_listen(chan, args):
+    try:
+        while True:
+            mid, payload = chan.recv_msg()
+            log("  fields: %r" % pb_fields(payload))
+            if mid == WIFI_VERSION_REQUEST:
+                # the radio asks again once TCP is up: answer as before
+                f = pb_decode(payload) if payload else {}
+                chan.send_msg(WIFI_VERSION_RESPONSE, version_reply(args, f))
+    except (EOFError, OSError) as e:
+        log("RFCOMM: %s" % e)
+
+
+# ---- Bluetooth transports ----
+
+def run_raw(args):
+    while True:
+        try:
+            sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
+            sock.connect((args.device, args.channel))
+            log("RFCOMM %s channel %d connected" % (args.device, args.channel))
+            session(Chan(sock.detach()), args)
+        except OSError as e:
+            log("RFCOMM connect failed: %s" % e)
+        time.sleep(args.retry)
+
+
+def run_bluez(args):
+    import dbus
+    import dbus.service
+    import dbus.mainloop.glib
+    from gi.repository import GLib
+
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SystemBus()
+
+    class Profile(dbus.service.Object):
+        @dbus.service.method("org.bluez.Profile1", in_signature="", out_signature="")
+        def Release(self):
+            log("profile released")
+
+        @dbus.service.method("org.bluez.Profile1", in_signature="oha{sv}", out_signature="")
+        def NewConnection(self, path, fd, props):
+            fd = fd.take()
+            log("RFCOMM connection from %s (fd %d)" % (path, fd))
+            threading.Thread(target=session, args=(Chan(fd), args), daemon=True).start()
+
+        @dbus.service.method("org.bluez.Profile1", in_signature="o", out_signature="")
+        def RequestDisconnection(self, path):
+            log("disconnection requested by %s" % path)
+
+        @dbus.service.method("org.bluez.Profile1", in_signature="", out_signature="")
+        def Cancel(self):
+            log("cancelled")
+
+    Profile(bus, PROFILE_PATH)
+    opts = {"Name": "Android Auto wireless (felix)", "AutoConnect": dbus.Boolean(False)}
+    if not args.also_server:
+        opts["Role"] = "client"
+    mgr = dbus.Interface(bus.get_object("org.bluez", "/org/bluez"), "org.bluez.ProfileManager1")
+    try:
+        mgr.RegisterProfile(PROFILE_PATH, AA_UUID, opts)
+    except dbus.exceptions.DBusException as e:
+        if "already registered" in str(e):
+            sys.exit("UUID already registered: another felix-aa-wireless is running "
+                     "(sudo pkill -f felix-aa-wireless)")
+        raise
+    log("profile %s registered (%s)" % (AA_UUID, "client+server" if args.also_server else "client"))
+    state = {"fails": 0, "idle_logged": False}
+
+    def on_device_changed(iface, changed, invalidated, path=None):
+        """The head unit's Bluetooth just connected (car on): get Android Auto
+        ready at once (start Waydroid and the head unit server if needed), in
+        parallel with the RFCOMM handshake. Event-driven: nothing runs while
+        the phone is away from the car."""
+        if iface != "org.bluez.Device1" or not bool(changed.get("Connected", False)):
+            return
+        try:
+            if args.device:
+                if mac(str(path)).upper() != args.device.upper():
+                    return
+            else:
+                props = dbus.Interface(bus.get_object("org.bluez", path),
+                                       "org.freedesktop.DBus.Properties")
+                uuids = [str(u).lower() for u in props.Get("org.bluez.Device1", "UUIDs")]
+                if AA_UUID not in uuids:
+                    return
+        except dbus.exceptions.DBusException:
+            return
+        log("head unit %s connected over Bluetooth: preparing Android Auto" % mac(str(path)))
+        if not state.get("reconnecting"):
+            state["fails"] = 0       # a new car connection: allow one reconnect again
+        threading.Thread(target=ensure_hu_server, args=(args,), daemon=True).start()
+        # Ask for the AA channel right away instead of waiting up to --retry
+        # seconds: ZLink opens Bluetooth and the hotspot as soon as it starts.
+        if not args.wait:
+            GLib.timeout_add_seconds(3, lambda: try_connect() and False)
+
+    bus.add_signal_receiver(on_device_changed, dbus_interface="org.freedesktop.DBus.Properties",
+                            signal_name="PropertiesChanged", bus_name="org.bluez",
+                            path_keyword="path")
+
+    def find_device():
+        """Device path of the head unit: --device, or any connected device
+        that publishes the AA wireless UUID."""
+        if args.device:
+            return "/org/bluez/%s/dev_%s" % (args.adapter, args.device.upper().replace(":", "_"))
+        om = dbus.Interface(bus.get_object("org.bluez", "/"), "org.freedesktop.DBus.ObjectManager")
+        for path, ifaces in om.GetManagedObjects().items():
+            d = ifaces.get("org.bluez.Device1")
+            if d and d.get("Connected") and AA_UUID in [str(u).lower() for u in d.get("UUIDs", [])]:
+                return str(path)
+        return None
+
+    def mac(path):
+        return path.rsplit("dev_", 1)[-1].replace("_", ":")
+
+    def reconnect(dev, path):
+        # After a session the radio's AA channel only opens again on a fresh
+        # Bluetooth link: br-connection-not-supported until then.
+        log("Bluetooth disconnect/connect %s" % mac(path))
+        state["reconnecting"] = True
+        GLib.timeout_add_seconds(20, lambda: state.pop("reconnecting", None) and False)
+        try:
+            dev.Disconnect(timeout=15)
+        except dbus.exceptions.DBusException as e:
+            log("Disconnect: %s" % e.get_dbus_message())
+        time.sleep(2)
+        dev.Connect(timeout=30,
+                    reply_handler=lambda: log("Bluetooth connected"),
+                    error_handler=lambda e: log("Connect failed: %s" % e.get_dbus_message()))
+
+    def on_profile_ok():
+        state["fails"] = 0
+        log("ConnectProfile ok")
+
+    def on_profile_error(e, dev, path):
+        msg = e.get_dbus_message() or str(e)
+        state["fails"] += 1
+        log("ConnectProfile failed: %s" % msg)
+        # reconnect Bluetooth once, on the 1st failure after the head unit
+        # connected: a reconnect moves the phone's media audio (A2DP) to the
+        # phone speaker and back, and a radio that keeps refusing (ZLink5
+        # stuck) needs ZLink5 reopened, not more reconnects
+        if ("not-supported" in msg or "profile-unavailable" in msg) and state["fails"] == 1:
+            reconnect(dev, path)
+        elif state["fails"] == 2:
+            log("radio refuses Android Auto: leave AA on the radio and reopen ZLink5")
+
+    def try_connect():
+        if busy.locked() or state.get("stopping"):
+            return True
+        try:
+            path = find_device()
+        except dbus.exceptions.DBusException as e:
+            log("BlueZ: %s" % e.get_dbus_message())
+            return True
+        if not path:
+            if not state["idle_logged"]:
+                log("waiting for a connected head unit with Android Auto wireless")
+                state["idle_logged"] = True
+            return True
+        state["idle_logged"] = False
+        dev = dbus.Interface(bus.get_object("org.bluez", path), "org.bluez.Device1")
+        log("ConnectProfile %s on %s" % (AA_UUID, mac(path)))
+        dev.ConnectProfile(AA_UUID, timeout=30, reply_handler=on_profile_ok,
+                           error_handler=lambda e: on_profile_error(e, dev, path))
+        return True
+
+    if not args.wait:
+        try_connect()
+        GLib.timeout_add_seconds(args.retry, try_connect)
+    loop = GLib.MainLoop()
+
+    def stop(*_):
+        # No UnregisterProfile here: BlueZ answers it by calling our
+        # Profile1.Release, which needs this main loop, so a blocking call
+        # deadlocks. BlueZ drops the profile when our D-Bus connection closes.
+        state["stopping"] = True
+        log("stopping")
+        t = threading.Thread(target=end_session, args=(args,), daemon=True)
+        t.start()
+        t.join(5)
+        log("stopped" if not t.is_alive() else "stop timed out, exiting anyway")
+        os._exit(0)
+    import signal
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        GLib.unix_signal_add(GLib.PRIORITY_HIGH, sig, stop)
+    loop.run()
+    os._exit(0)
+
+
+def main():
+    p = argparse.ArgumentParser(description="Wireless Android Auto bridge: head unit <-> Waydroid")
+    p.add_argument("--device", help="head unit Bluetooth MAC (default: any connected device "
+                   "that publishes the Android Auto wireless UUID)")
+    p.add_argument("--adapter", default="hci0")
+    p.add_argument("--ifname", default="wlan0", help="Wi-Fi interface for the head unit network")
+    p.add_argument("--waydroid", default="192.168.240.112:5277", help="AA head unit server")
+    p.add_argument("--channel", type=int, help="raw RFCOMM channel (skips BlueZ profile/SDP)")
+    p.add_argument("--wait", action="store_true", help="do not call ConnectProfile, wait for the head unit")
+    p.add_argument("--also-server", action="store_true", help="also publish the UUID (head unit connects to us)")
+    p.add_argument("--retry", type=int, default=15, help="seconds between connection attempts")
+    p.add_argument("--version-reply", choices=["echo", "status", "empty"], default="echo",
+                   help="payload of WifiVersionResponse: echo major/minor (default), status=0, or empty")
+    p.add_argument("--no-start-server", dest="start_server", action="store_false",
+                   help="do not start the AA head unit server in Waydroid")
+    p.add_argument("--no-wifi", action="store_true", help="already on the head unit Wi-Fi (debug)")
+    p.add_argument("--debug", action="store_true",
+                   help="log raw handshake bytes (includes the radio's Wi-Fi key)")
+    p.add_argument("--dry-run", action="store_true", help=argparse.SUPPRESS)
+    args = p.parse_args()
+    global DEBUG
+    DEBUG = args.debug
+    if args.channel and not args.device:
+        p.error("--channel needs --device")
+    host, port = args.waydroid.rsplit(":", 1)
+    args.waydroid = (host, int(port))
+    log("felix-aa-wireless: head unit %s, Waydroid %s:%d"
+        % ((args.device or "auto",) + args.waydroid))
+    (run_raw if args.channel else run_bluez)(args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(0)

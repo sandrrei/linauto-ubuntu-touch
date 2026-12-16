@@ -1,0 +1,151 @@
+import QtQuick 2.12
+import QtQuick.Window 2.12
+import Qt.labs.settings 1.0
+import "run/menu-data.js" as Data
+import "sizes.js" as Size
+
+Window {
+    id: w
+    visible: true
+    width: 1024; height: 552
+    color: "#111417"
+    title: "menu"
+    property var open: []          // open applications, the latest first
+    property string starting: ""
+    property date now: new Date()
+    property bool keys: false      // keyboard shown
+    property bool inApp: false
+    // panel on the right: weather on top, music below. "wide" applications (the
+    // map) hide it when they are touched; the button brings it back
+    property bool tucked: false
+    readonly property bool panel: store.panel && !tucked
+    property int touch: -1
+    property var stations: []
+    readonly property int panelWidth: panel && !keys ? Math.round(300 * Size.bars) : 0
+    onPanelWidthChanged: console.log("MENU panel " + panelWidth)
+    property var playing: null
+    readonly property int railWidth: Math.round(88 * Size.bars)
+    property int kb: -1
+    Settings { id: store; fileName: "menu-linauto.conf"; property bool panel: true }
+    Settings { id: radio; fileName: "radios-linauto.conf"; property string favourites: "" }     // only read
+    Component.onCompleted: {
+        console.log("MENU panel " + panelWidth); listen(0)
+        try { if (radio.favourites) stations = JSON.parse(radio.favourites) } catch (e) {}
+    }
+    function tell(what) { var x = new XMLHttpRequest(); x.open("GET", Data.link + "/" + what); x.send() }
+    function listen(v) {           // panel.py answers when there is news
+        if (!Data.link) return
+        var x = new XMLHttpRequest()
+        x.onreadystatechange = function () {
+            if (x.readyState !== XMLHttpRequest.DONE) return
+            var s; try { s = JSON.parse(x.responseText) } catch (e) { again.v = 0; again.restart(); return }
+            w.playing = s.now
+            if (s.stations && JSON.stringify(s.stations) !== again.list) { again.list = JSON.stringify(s.stations); w.stations = s.stations }
+            if (w.touch >= 0 && s.touch !== w.touch && w.inApp && !w.keys && Data.apps[w.open[0]].wide) w.tucked = true
+            w.touch = s.touch
+            if (w.kb >= 0 && s.kb !== w.kb && w.inApp) w.showKeys(true)
+            w.kb = s.kb; again.v = s.v; again.restart()
+        }
+        x.open("GET", Data.link + "/state?v=" + v); x.send()
+    }
+    Timer { id: again; property int v: 0; property string list: ""; interval: v ? 30 : 3000; onTriggered: w.listen(v) }
+    function togglePanel() {
+        if (keys) { showKeys(false); tucked = false; store.panel = true }
+        else if (!panel) { store.panel = true; tucked = false }
+        else if (inApp && Data.apps[open[0]].wide) tucked = true
+        else store.panel = false
+    }
+    function playStation(key) {    // the radio application stays in the background
+        for (var i = 0; i < Data.apps.length; i++) if (Data.apps[i].key === "radio") {
+            if (open.indexOf(i) < 0) { var l = open.slice(0, 4); l.push(i); open = l }
+            console.log("MENU background radio")
+        }
+        tell("do?c=" + encodeURIComponent("play:" + key))
+    }
+    function openKey(k) { for (var i = 0; i < Data.apps.length; i++) if (Data.apps[i].key === k) { go(i); return } }
+    function go(i) {
+        var a = Data.apps[i]
+        console.log("MENU open " + a.key)
+        open = [i].concat(open.filter(function (x) { return x !== i })).slice(0, 5)
+        tucked = false; keys = false; inApp = true; console.log("MENU keyboard 0")
+        starting = a.name; wait.restart()
+    }
+    function showKeys(on) { keys = on; console.log("MENU keyboard " + (on ? Math.round(board.height * Size.keyboard) : 0)) }
+    Timer { interval: 5000; running: true; repeat: true; onTriggered: w.now = new Date() }
+    Timer { id: wait; interval: 9000; onTriggered: w.starting = "" }
+
+    Rectangle {                    // strip, always visible
+        id: rail
+        width: 88; height: parent.height / Size.bars; color: "#1b2026"
+        scale: Size.bars; transformOrigin: Item.TopLeft
+        Text { anchors.horizontalCenter: parent.horizontalCenter; y: 14; color: "white"; font.pixelSize: 26; text: Qt.formatTime(w.now, "hh:mm") }
+        Column {
+            anchors.horizontalCenter: parent.horizontalCenter; y: 64; spacing: 14
+            Repeater {
+                model: w.open
+                Tile { width: 72; height: 72; app: Data.apps[modelData]; small: true; onTapped: w.go(modelData) }
+            }
+        }
+        Rectangle {                // keyboard, only with an application open
+            visible: w.inApp
+            width: 72; height: 60; radius: 14; color: kb.pressed ? "#e95420" : w.keys ? "#2e7d4f" : "#2c343d"
+            anchors.horizontalCenter: parent.horizontalCenter; anchors.bottom: parent.bottom; anchors.bottomMargin: 162
+            Grid { anchors.centerIn: parent; columns: 5; spacing: 4; Repeater { model: 10; Rectangle { width: 8; height: 8; radius: 2; color: "white" } } }
+            Rectangle { width: 34; height: 6; radius: 2; color: "white"; anchors.horizontalCenter: parent.horizontalCenter; y: 46 }
+            MouseArea { id: kb; anchors.fill: parent; onClicked: w.showKeys(!w.keys) }
+        }
+        Rectangle {                // shows or hides the panel
+            width: 72; height: 56; radius: 14; color: pn.pressed ? "#e95420" : w.panelWidth > 0 ? "#2e7d4f" : "#2c343d"
+            anchors.horizontalCenter: parent.horizontalCenter; anchors.bottom: parent.bottom; anchors.bottomMargin: 96
+            Rectangle { x: 14; y: 13; width: 24; height: 30; radius: 4; color: "white" }
+            Rectangle { x: 42; y: 13; width: 16; height: 13; radius: 4; color: "white" }
+            Rectangle { x: 42; y: 30; width: 16; height: 13; radius: 4; color: "white" }
+            MouseArea { id: pn; anchors.fill: parent; onClicked: w.togglePanel() }
+        }
+        Rectangle {
+            width: 72; height: 72; radius: 36; color: home.pressed ? "#e95420" : "#2c343d"
+            anchors.horizontalCenter: parent.horizontalCenter; anchors.bottom: parent.bottom; anchors.bottomMargin: 12
+            Grid { anchors.centerIn: parent; columns: 3; spacing: 6; Repeater { model: 9; Rectangle { width: 9; height: 9; radius: 5; color: "white" } } }
+            MouseArea { id: home; anchors.fill: parent; onClicked: { w.starting = ""; w.tucked = false; w.keys = false; w.inApp = false; console.log("MENU home") } }
+        }
+    }
+    Grid {
+        id: grid
+        x: w.railWidth + 20; y: 20; scale: Size.menu; transformOrigin: Item.TopLeft
+        columns: Math.max(2, Math.floor((w.width - w.railWidth - w.panelWidth - 20) / Size.menu / 300)); spacing: 24
+        Repeater {
+            model: Data.apps.length
+            Tile { width: 276; height: 214; app: Data.apps[index]; onTapped: w.go(index) }
+        }
+    }
+    Rectangle {
+        visible: w.starting !== ""
+        x: w.railWidth; width: parent.width - x - w.panelWidth; height: parent.height; color: "#e6111417"
+        MouseArea { anchors.fill: parent }
+        Text { anchors.centerIn: parent; color: "white"; font.pixelSize: 28; text: "Opening " + w.starting + "…" }
+    }
+    Item {
+        visible: w.panelWidth > 0
+        x: parent.width - w.panelWidth; width: 300; height: parent.height / Size.bars
+        scale: Size.bars; transformOrigin: Item.TopLeft
+        Weather { x: 10; y: 10; width: 280; height: 276; onTapped: w.openKey("weather") }
+        NowPlaying {
+            x: 10; y: 296; width: 280; height: parent.height - 306
+            n: w.playing
+            openers: Data.apps.filter(function (a) { return a.key === "radio" || a.key === "music" })
+            onOrder: w.tell("do?c=" + c)
+            onTapped: w.openKey(app)
+            stations: w.stations
+            onStation: w.playStation(key)
+        }
+    }
+    Keyboard {
+        id: board
+        visible: w.keys
+        x: w.railWidth; width: (parent.width - x) / Size.keyboard
+        height: 244; y: parent.height - height * Size.keyboard
+        scale: Size.keyboard; transformOrigin: Item.TopLeft
+        onTyped: console.log("MENU key " + code + " " + shift)
+        onHide: w.showKeys(false)
+    }
+}

@@ -1,0 +1,155 @@
+From 6e700e2db5ac644a0accb6781ecf1c7576054320 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 15:40:51 +0000
+Subject: [PATCH] compositor: room for an on-screen keyboard of the home window
+ and typing into the active application (TypeKey, ShowKeyboard), keyboard
+ layout from LINAUTO_XKB_LAYOUT
+
+---
+ crates/linauto-compositor/src/carbus.rs | 15 +++++++++++++++
+ crates/linauto-compositor/src/input.rs  | 14 ++++++++++++++
+ crates/linauto-compositor/src/main.rs   | 10 +++++++++-
+ crates/linauto-compositor/src/state.rs  | 13 +++++++++++++
+ 4 files changed, 51 insertions(+), 1 deletion(-)
+
+diff --git a/crates/linauto-compositor/src/carbus.rs b/crates/linauto-compositor/src/carbus.rs
+index 1d0f03d..448390d 100644
+--- a/crates/linauto-compositor/src/carbus.rs
++++ b/crates/linauto-compositor/src/carbus.rs
+@@ -12,6 +12,10 @@ pub enum Command {
+     ShowHome,
+     Back,
+     Activate(String, oneshot::Sender<bool>),
++    /// Types a key (evdev code) into the active application.
++    TypeKey(u32, bool),
++    /// Height kept free below the applications for the on-screen keyboard.
++    Keyboard(i32),
+ }
+ 
+ #[derive(Clone, Default, PartialEq)]
+@@ -75,6 +79,17 @@ impl CarIface {
+         let _ = self.commands.send(Command::ShowHome);
+     }
+ 
++    /// Types a key (evdev code) into the active application, with shift.
++    fn type_key(&self, code: u32, shift: bool) {
++        let _ = self.commands.send(Command::TypeKey(code, shift));
++    }
++
++    /// Keeps `height` logical pixels below the applications free, where the
++    /// home window shows its on-screen keyboard; 0 hides it.
++    fn show_keyboard(&self, height: i32) {
++        let _ = self.commands.send(Command::Keyboard(height));
++    }
++
+     /// Sends "back" to the active application.
+     fn back(&self) {
+         let _ = self.commands.send(Command::Back);
+diff --git a/crates/linauto-compositor/src/input.rs b/crates/linauto-compositor/src/input.rs
+index b766179..9101778 100644
+--- a/crates/linauto-compositor/src/input.rs
++++ b/crates/linauto-compositor/src/input.rs
+@@ -92,6 +92,20 @@ fn tap(state: &mut State, evdev: u32) {
+     press(state, evdev, false);
+ }
+ 
++/// A key of the on-screen keyboard, for the active application.
++pub fn type_key(state: &mut State, code: u32, shift: bool) {
++    if code == 0 || code > 248 || state.active_surface().is_none() {
++        return;
++    }
++    if shift {
++        press(state, KEY_LEFTSHIFT, true);
++    }
++    tap(state, code);
++    if shift {
++        press(state, KEY_LEFTSHIFT, false);
++    }
++}
++
+ pub fn key(state: &mut State, code: u32, down: bool) {
+     let evdev = match code {
+         AKEY_HOME => {
+diff --git a/crates/linauto-compositor/src/main.rs b/crates/linauto-compositor/src/main.rs
+index 9365646..44d9dec 100644
+--- a/crates/linauto-compositor/src/main.rs
++++ b/crates/linauto-compositor/src/main.rs
+@@ -184,7 +184,12 @@ fn main() -> Result<()> {
+ 
+     let mut seat_state = SeatState::new();
+     let mut seat = seat_state.new_wl_seat(&dh, "car");
+-    seat.add_keyboard(Default::default(), 400, 40)?;
++    let layout = std::env::var("LINAUTO_XKB_LAYOUT").unwrap_or_default();
++    let xkb = smithay::input::keyboard::XkbConfig { layout: &layout, ..Default::default() };
++    if seat.add_keyboard(xkb, 400, 40).is_err() {
++        log::warn!("keyboard layout '{layout}' not usable, using the default");
++        seat.add_keyboard(Default::default(), 400, 40)?;
++    }
+     seat.add_touch();
+ 
+     let (bus, bus_rx) = carbus::start();
+@@ -196,6 +201,8 @@ fn main() -> Result<()> {
+                     state.show_home()
+                 }
+                 carbus::Command::Back => input::back(state),
++                carbus::Command::TypeKey(code, shift) => input::type_key(state, code, shift),
++                carbus::Command::Keyboard(height) => state.show_keyboard(height),
+                 carbus::Command::Activate(app, reply) => {
+                     let ok = state.activate_app(&app);
+                     let _ = reply.send(ok);
+@@ -234,6 +241,7 @@ fn main() -> Result<()> {
+         hidden: Vec::new(),
+         rail: std::env::var("LINAUTO_RAIL").ok().and_then(|v| v.parse().ok()).unwrap_or(0).max(0),
+         home_window: None,
++        keyboard_height: 0,
+         popups: PopupManager::default(),
+         compositor_state: CompositorState::new::<State>(&dh),
+         xdg_shell_state: XdgShellState::new::<State>(&dh),
+diff --git a/crates/linauto-compositor/src/state.rs b/crates/linauto-compositor/src/state.rs
+index 1db3cfd..5c13600 100644
+--- a/crates/linauto-compositor/src/state.rs
++++ b/crates/linauto-compositor/src/state.rs
+@@ -112,6 +112,8 @@ pub struct State {
+     /// With a strip: the first window. It is always shown, below the
+     /// applications, and covers the whole output.
+     pub home_window: Option<Window>,
++    /// Height below the applications for the keyboard of the home window.
++    pub keyboard_height: i32,
+     pub popups: PopupManager,
+     pub compositor_state: CompositorState,
+     pub xdg_shell_state: XdgShellState,
+@@ -157,6 +159,9 @@ impl State {
+         let rail = self.rail.min(area.size.w / 2);
+         area.loc.x += rail;
+         area.size.w -= rail;
++        if self.home_window.is_some() {
++            area.size.h -= self.keyboard_height.clamp(0, area.size.h / 2);
++        }
+         area
+     }
+ 
+@@ -168,6 +173,13 @@ impl State {
+         }
+     }
+ 
++    pub fn show_keyboard(&mut self, height: i32) {
++        if self.keyboard_height != height {
++            self.keyboard_height = height;
++            self.arrange_windows();
++        }
++    }
++
+     /// The windows shown, without the home window.
+     fn shown(&self) -> impl DoubleEndedIterator<Item = &Window> {
+         self.space.elements().filter(|w| Some(*w) != self.home_window.as_ref())
+@@ -257,6 +269,7 @@ impl State {
+             }
+             self.hidden.push(w);
+         }
++        self.show_keyboard(0);
+         self.focus_ui();
+         self.publish_windows();
+     }
+-- 
+2.43.0
+

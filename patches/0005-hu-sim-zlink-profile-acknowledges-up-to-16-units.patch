@@ -1,0 +1,24 @@
+From 41568d23f7048e0f3775f9bcdbc8ee0d6185c12d Mon Sep 17 00:00:00 2001
+From: linauto-ut <ut@localhost>
+Date: Wed, 16 Dec 2026 09:53:55 +0000
+Subject: [PATCH 5/8] hu-sim: zlink profile acknowledges up to 16 units
+
+---
+ crates/linauto-protocol/src/sim.rs | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/crates/linauto-protocol/src/sim.rs b/crates/linauto-protocol/src/sim.rs
+index c607e25..4968812 100644
+--- a/crates/linauto-protocol/src/sim.rs
++++ b/crates/linauto-protocol/src/sim.rs
+@@ -100,6 +100,7 @@ impl HeadUnitConfig {
+                 margins: (256, 168),
+                 density: 160,
+             }],
++            video_max_unacked: 16,
+             touchscreen: (1280, 720),
+             ..Self::new(tls)
+         }
+-- 
+2.43.0
+

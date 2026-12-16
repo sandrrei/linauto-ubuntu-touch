@@ -1,0 +1,222 @@
+From d03d2153d105dbb930150e97e89713241f08ecec Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 13:51:23 +0000
+Subject: [PATCH] compositor: home window with a strip that stays visible
+ (LINAUTO_RAIL), Activate by pid; session: touch positions inside the visible
+ part (LINAUTO_TOUCH=visible) for ZLink5
+
+---
+ crates/linauto-compositor/src/main.rs  |  2 +
+ crates/linauto-compositor/src/state.rs | 69 ++++++++++++++++++++++----
+ crates/linauto-session/src/main.rs     |  8 ++-
+ 3 files changed, 67 insertions(+), 12 deletions(-)
+
+diff --git a/crates/linauto-compositor/src/main.rs b/crates/linauto-compositor/src/main.rs
+index 60362a0..9365646 100644
+--- a/crates/linauto-compositor/src/main.rs
++++ b/crates/linauto-compositor/src/main.rs
+@@ -232,6 +232,8 @@ fn main() -> Result<()> {
+         socket_name,
+         space: Space::default(),
+         hidden: Vec::new(),
++        rail: std::env::var("LINAUTO_RAIL").ok().and_then(|v| v.parse().ok()).unwrap_or(0).max(0),
++        home_window: None,
+         popups: PopupManager::default(),
+         compositor_state: CompositorState::new::<State>(&dh),
+         xdg_shell_state: XdgShellState::new::<State>(&dh),
+diff --git a/crates/linauto-compositor/src/state.rs b/crates/linauto-compositor/src/state.rs
+index a3d9c69..1db3cfd 100644
+--- a/crates/linauto-compositor/src/state.rs
++++ b/crates/linauto-compositor/src/state.rs
+@@ -106,6 +106,12 @@ pub struct State {
+     pub space: Space<Window>,
+     /// Application windows that are not shown (home screen visible).
+     pub hidden: Vec<Window>,
++    /// Width of the strip on the left that stays with the home window; 0
++    /// without one (LINAUTO_RAIL).
++    pub rail: i32,
++    /// With a strip: the first window. It is always shown, below the
++    /// applications, and covers the whole output.
++    pub home_window: Option<Window>,
+     pub popups: PopupManager,
+     pub compositor_state: CompositorState,
+     pub xdg_shell_state: XdgShellState,
+@@ -147,12 +153,32 @@ impl State {
+ 
+     /// Area for application windows (output minus exclusive layer zones).
+     pub fn app_area(&self) -> Rectangle<i32, Logical> {
++        let mut area = self.full_area();
++        let rail = self.rail.min(area.size.w / 2);
++        area.loc.x += rail;
++        area.size.w -= rail;
++        area
++    }
++
++    /// The output minus exclusive layer zones.
++    pub fn full_area(&self) -> Rectangle<i32, Logical> {
+         match self.output() {
+             Some(o) => layer_map_for_output(o).non_exclusive_zone(),
+             None => Rectangle::default(),
+         }
+     }
+ 
++    /// The windows shown, without the home window.
++    fn shown(&self) -> impl DoubleEndedIterator<Item = &Window> {
++        self.space.elements().filter(|w| Some(*w) != self.home_window.as_ref())
++    }
++
++    fn client_pid(&self, window: &Window) -> Option<i32> {
++        let surface = window.toplevel()?.wl_surface().clone();
++        let client = self.display.get_client(surface.id()).ok()?;
++        client.get_credentials(&self.display).ok().map(|c| c.pid)
++    }
++
+     pub fn app_id(window: &Window) -> String {
+         window
+             .toplevel()
+@@ -170,8 +196,11 @@ impl State {
+     /// Sizes all application windows to the application area.
+     pub fn arrange_windows(&mut self) {
+         let area = self.app_area();
++        let full = self.full_area();
++        let home = self.home_window.clone();
+         let windows: Vec<Window> = self.space.elements().cloned().chain(self.hidden.iter().cloned()).collect();
+         for w in &windows {
++            let area = if Some(w) == home.as_ref() { full } else { area };
+             if let Some(t) = w.toplevel() {
+                 t.with_pending_state(|s| {
+                     s.size = Some(area.size);
+@@ -187,15 +216,16 @@ impl State {
+             }
+         }
+         for w in self.space.elements().cloned().collect::<Vec<_>>() {
+-            self.space.map_element(w, area.loc, false);
++            let loc = if Some(&w) == home.as_ref() { full.loc } else { area.loc };
++            self.space.map_element(w, loc, false);
+         }
+     }
+ 
+     /// Shows `window` as the only visible application window.
+     pub fn activate(&mut self, window: Window) {
+         log::debug!("activating window of '{}'", Self::app_id(&window));
+-        let area = self.app_area();
+-        for w in self.space.elements().cloned().collect::<Vec<_>>() {
++        let area = if self.home_window.as_ref() == Some(&window) { self.full_area() } else { self.app_area() };
++        for w in self.shown().cloned().collect::<Vec<_>>() {
+             if w != window {
+                 self.space.unmap_elem(&w);
+                 self.hidden.push(w);
+@@ -219,7 +249,7 @@ impl State {
+     /// Hides all application windows, revealing the home screen.
+     pub fn show_home(&mut self) {
+         log::debug!("home: {} shown, {} hidden windows", self.space.elements().count(), self.hidden.len());
+-        for w in self.space.elements().cloned().collect::<Vec<_>>() {
++        for w in self.shown().cloned().collect::<Vec<_>>() {
+             self.space.unmap_elem(&w);
+             w.set_activated(false);
+             if let Some(t) = w.toplevel() {
+@@ -234,7 +264,7 @@ impl State {
+     /// Gives the keyboard focus to the layer surface that takes keyboard
+     /// input (the car user interface), if no application window is shown.
+     pub fn focus_ui(&mut self) {
+-        if self.space.elements().next().is_some() {
++        if self.shown().next().is_some() {
+             return;
+         }
+         let ui = self.output().and_then(|o| {
+@@ -249,7 +279,16 @@ impl State {
+ 
+     /// Activates the window of `app_id`; false if there is none.
+     pub fn activate_app(&mut self, app_id: &str) -> bool {
+-        let found = self.space.elements().chain(self.hidden.iter()).find(|w| Self::app_id(w) == app_id).cloned();
++        // "pid:N": the window of that process
++        let pid = app_id.strip_prefix("pid:").and_then(|p| p.parse::<i32>().ok());
++        let found = self
++            .shown()
++            .chain(self.hidden.iter())
++            .find(|w| match pid {
++                Some(p) => self.client_pid(w) == Some(p),
++                None => Self::app_id(w) == app_id,
++            })
++            .cloned();
+         match found {
+             Some(w) => {
+                 self.activate(w);
+@@ -260,8 +299,8 @@ impl State {
+     }
+ 
+     pub fn publish_windows(&self) {
+-        let active = self.space.elements().next_back().map(Self::app_id).unwrap_or_default();
+-        let mut all: Vec<String> = self.space.elements().chain(self.hidden.iter()).map(Self::app_id).collect();
++        let active = self.shown().next_back().map(Self::app_id).unwrap_or_default();
++        let mut all: Vec<String> = self.shown().chain(self.hidden.iter()).map(Self::app_id).collect();
+         all.sort();
+         let back = match self.active_surface() {
+             None => false,
+@@ -272,7 +311,7 @@ impl State {
+ 
+     /// Surface of the visible application window.
+     pub fn active_surface(&self) -> Option<WlSurface> {
+-        self.space.elements().next_back()?.toplevel().map(|t| t.wl_surface().clone())
++        self.shown().next_back()?.toplevel().map(|t| t.wl_surface().clone())
+     }
+ 
+     /// Whether back has an effect in the window of `surface`, if the
+@@ -497,13 +536,17 @@ impl XdgShellHandler for State {
+     }
+ 
+     fn new_toplevel(&mut self, surface: ToplevelSurface) {
+-        let area = self.app_area();
++        let is_home = self.rail > 0 && self.home_window.is_none();
++        let area = if is_home { self.full_area() } else { self.app_area() };
+         surface.with_pending_state(|s| {
+             s.size = Some(area.size);
+             s.states.set(xdg_toplevel::State::Maximized);
+             s.states.set(xdg_toplevel::State::Activated);
+         });
+         let window = Window::new_wayland_window(surface);
++        if is_home {
++            self.home_window = Some(window.clone());
++        }
+         self.activate(window);
+     }
+ 
+@@ -516,11 +559,15 @@ impl XdgShellHandler for State {
+             .cloned()
+             .collect();
+         for w in gone {
++            if self.home_window.as_ref() == Some(&w) {
++                self.home_window = None;
++            }
+             self.space.unmap_elem(&w);
+             self.hidden.retain(|h| h != &w);
+         }
+         // Show the most recent remaining window, otherwise the home screen.
+-        if self.space.elements().next().is_none() {
++        // With a home window that one is shown instead.
++        if self.home_window.is_none() && self.shown().next().is_none() {
+             if let Some(w) = self.hidden.pop() {
+                 self.activate(w);
+                 return;
+diff --git a/crates/linauto-session/src/main.rs b/crates/linauto-session/src/main.rs
+index c990be4..e1f7ab7 100644
+--- a/crates/linauto-session/src/main.rs
++++ b/crates/linauto-session/src/main.rs
+@@ -734,7 +734,13 @@ async fn session_inner(
+                                 None
+                             }
+                         };
+-                        touch_size = display.or(Some((mode.width - mode.width_margin, mode.height - mode.height_margin)));
++                        let visible = (mode.width - mode.width_margin, mode.height - mode.height_margin);
++                        // ZLink5 announces a touch screen of the size of the whole
++                        // picture but sends positions inside the visible part.
++                        touch_size = match std::env::var("LINAUTO_TOUCH").as_deref() {
++                            Ok("visible") => Some(visible),
++                            _ => display.or(Some(visible)),
++                        };
+                         phone.open_channel(vs.channel)?;
+                         let mut stream = stream::VideoStream::new(vs.channel);
+                         stream.set_blocked(locked && !cfg.policy.project_while_locked);
+-- 
+2.43.0
+

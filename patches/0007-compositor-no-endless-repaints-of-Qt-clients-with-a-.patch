@@ -1,0 +1,82 @@
+From 3accf73def81d7cc04c83ac38a06b0399907fe70 Mon Sep 17 00:00:00 2001
+From: linauto-ut <ut@localhost>
+Date: Wed, 16 Dec 2026 10:47:52 +0000
+Subject: [PATCH 7/8] compositor: no endless repaints of Qt clients with a slow
+ encoder
+
+---
+ crates/linauto-compositor/src/render.rs | 12 +++++++++++-
+ crates/linauto-compositor/src/state.rs  |  5 +++++
+ 2 files changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/crates/linauto-compositor/src/render.rs b/crates/linauto-compositor/src/render.rs
+index 03a8f04..e6cc3d7 100644
+--- a/crates/linauto-compositor/src/render.rs
++++ b/crates/linauto-compositor/src/render.rs
+@@ -99,6 +99,8 @@ pub struct Renderer {
+     pub direct_allowed: bool,
+     last_sent: Option<Instant>,
+     last_damage: Option<Instant>,
++    /// Pictures sent since the last change.
++    unchanged: u32,
+     /// Input from the car not yet followed by a changed picture.
+     input_at: Option<Instant>,
+     start: Instant,
+@@ -111,6 +113,9 @@ const KEEPALIVE: Duration = Duration::from_secs(1);
+ /// After a change, pictures keep coming at the full rate for this long:
+ /// head unit decoders may hold back a few pictures before displaying.
+ const SETTLE: Duration = Duration::from_millis(1000);
++/// Pictures without a change that are enough for that; a slow encoder is
++/// free again for the next input sooner.
++const SETTLE_PICTURES: u32 = 8;
+ 
+ type GlesElement = smithay::desktop::space::SpaceRenderElements<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>;
+ 
+@@ -126,6 +131,7 @@ impl Renderer {
+             direct_allowed: true,
+             last_sent: None,
+             last_damage: None,
++            unchanged: 0,
+             input_at: None,
+             start: Instant::now(),
+             pictures: 0,
+@@ -291,8 +297,9 @@ impl Renderer {
+         log::trace!("rendered in {:.1} ms, damage {damaged}, direct {direct}", started.elapsed().as_secs_f64() * 1e3);
+         if damaged {
+             self.last_damage = Some(Instant::now());
++            self.unchanged = 0;
+         }
+-        let settling = self.last_damage.is_some_and(|d| d.elapsed() < SETTLE);
++        let settling = self.last_damage.is_some_and(|d| d.elapsed() < SETTLE) && self.unchanged < SETTLE_PICTURES;
+         let due = damaged || settling || self.keyframe || self.last_sent.is_none_or(|l| l.elapsed() >= KEEPALIVE);
+         if !due {
+             return Ok(Vec::new());
+@@ -347,6 +354,9 @@ impl Renderer {
+             // The period counts from the start of the frame, as the clock does.
+             self.last_sent = Some(started);
+             self.pictures += 1;
++            if !damaged {
++                self.unchanged = self.unchanged.saturating_add(1);
++            }
+             if direct {
+                 self.direct_pictures += 1;
+             }
+diff --git a/crates/linauto-compositor/src/state.rs b/crates/linauto-compositor/src/state.rs
+index 6a656a2..a3d9c69 100644
+--- a/crates/linauto-compositor/src/state.rs
++++ b/crates/linauto-compositor/src/state.rs
+@@ -336,6 +336,11 @@ impl State {
+             .env("WAYLAND_DISPLAY", &self.socket_name)
+             .env("QT_QPA_PLATFORM", "wayland")
+             .env("XDG_SESSION_TYPE", "wayland")
++            // Qt takes a window without a frame callback for 100 ms as
++            // hidden and repaints all of it with the next one. With a slow
++            // software encoder that never ends: every repaint makes
++            // pictures, which delay the callbacks again.
++            .env("QT_WAYLAND_FRAME_CALLBACK_TIMEOUT", "0")
+             .env_remove("DISPLAY")
+             .env_remove("WAYLAND_SOCKET")
+             .env_remove(linauto_ipc::FD_ENV)
+-- 
+2.43.0
+

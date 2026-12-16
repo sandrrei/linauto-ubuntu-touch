@@ -1,0 +1,27 @@
+From d5fdc2b090a9fbbf4a55b92a2ea62c6ae029e078 Mon Sep 17 00:00:00 2001
+From: linauto-ut <ut@localhost>
+Date: Wed, 16 Dec 2026 11:15:59 +0000
+Subject: [PATCH 8/8] hu-sim: an interrupted read is not the end of the
+ connection
+
+---
+ crates/linauto-hu-sim/src/main.rs | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/crates/linauto-hu-sim/src/main.rs b/crates/linauto-hu-sim/src/main.rs
+index 9c88158..588178b 100644
+--- a/crates/linauto-hu-sim/src/main.rs
++++ b/crates/linauto-hu-sim/src/main.rs
+@@ -30,7 +30,8 @@ impl Conn {
+             Conn::Tcp(s) => match s.read(buf) {
+                 Ok(0) => Err(ErrorKind::UnexpectedEof.into()),
+                 Ok(n) => Ok(n),
+-                Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => Ok(0),
++                // Interrupted: the process was stopped and continued.
++                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => Ok(0),
+                 Err(e) => Err(e),
+             },
+             Conn::Usb(l) => l.read(buf, Duration::from_millis(5)),
+-- 
+2.43.0
+

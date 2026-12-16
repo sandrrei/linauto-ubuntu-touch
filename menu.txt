@@ -1,0 +1,9 @@
+# Applications in the menu: word of the application's name|label|colour|options
+# Names: bash 9-app.sh list. Applications that are not installed are left out.
+# Option "wide": a touch in the application hides the panel on the right.
+music|Music|#e0245e
+radio|Radio|#e95420
+calculator|Calculator|#3b7dd8
+clock|Clock|#5e2750
+weather|Weather|#2c9ab7
+pure-maps|Maps|#2e8b57|wide
