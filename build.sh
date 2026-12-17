@@ -21,6 +21,7 @@ export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$D/build/target}
  cargo build --locked --release --target $T -p linauto-compositor -p linauto-hu-sim)
 mkdir -p bin
 for p in session compositor hu-sim; do aarch64-linux-gnu-strip -o bin/linauto-$p "$CARGO_TARGET_DIR/$T/release/linauto-$p"; done
+$CC -O2 -o eq/parec eq/parec.c -lm
 $CC -shared -fPIC -O2 -o gl/libenvfix.so gl/env-fix.c
 $CC -shared -fPIC -O2 -o gl/libnohybrisvideo.so gl/no-hybris-video.c
 $CC -shared -fPIC -O2 -o gl/libnoscreensaver.so gl/screensaver-stub.c

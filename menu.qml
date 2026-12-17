@@ -19,6 +19,12 @@ Window {
     // map) hide it when they are touched; the button brings it back
     property bool tucked: false
     readonly property bool panel: store.panel && !tucked
+    property bool full: false      // what plays, on the whole screen
+    property bool tuning: false    // equalizer
+    function tune() {              // it is drawn in the home window
+        if (inApp) { starting = ""; inApp = false; keys = false; tucked = false; console.log("MENU keyboard 0"); console.log("MENU home") }
+        tuning = true
+    }
     property int touch: -1
     property var stations: []
     readonly property int panelWidth: panel && !keys ? Math.round(300 * Size.bars) : 0
@@ -39,7 +45,7 @@ Window {
         x.onreadystatechange = function () {
             if (x.readyState !== XMLHttpRequest.DONE) return
             var s; try { s = JSON.parse(x.responseText) } catch (e) { again.v = 0; again.restart(); return }
-            w.playing = s.now
+            w.playing = s.now; if (!s.now) w.full = false
             if (s.stations && JSON.stringify(s.stations) !== again.list) { again.list = JSON.stringify(s.stations); w.stations = s.stations }
             if (w.touch >= 0 && s.touch !== w.touch && w.inApp && !w.keys && Data.apps[w.open[0]].wide) w.tucked = true
             w.touch = s.touch
@@ -67,6 +73,7 @@ Window {
         var a = Data.apps[i]
         console.log("MENU open " + a.key)
         open = [i].concat(open.filter(function (x) { return x !== i })).slice(0, 5)
+        full = false; tuning = false
         tucked = false; keys = false; inApp = true; console.log("MENU keyboard 0")
         starting = a.name; wait.restart()
     }
@@ -106,7 +113,8 @@ Window {
             width: 72; height: 72; radius: 36; color: home.pressed ? "#e95420" : "#2c343d"
             anchors.horizontalCenter: parent.horizontalCenter; anchors.bottom: parent.bottom; anchors.bottomMargin: 12
             Grid { anchors.centerIn: parent; columns: 3; spacing: 6; Repeater { model: 9; Rectangle { width: 9; height: 9; radius: 5; color: "white" } } }
-            MouseArea { id: home; anchors.fill: parent; onClicked: { w.starting = ""; w.tucked = false; w.keys = false; w.inApp = false; console.log("MENU home") } }
+            MouseArea { id: home; anchors.fill: parent; onClicked: { if (!w.inApp) { w.full = false; w.tuning = false }
+                w.starting = ""; w.tucked = false; w.keys = false; w.inApp = false; console.log("MENU home") } }
         }
     }
     Grid {
@@ -134,10 +142,26 @@ Window {
             n: w.playing
             openers: Data.apps.filter(function (a) { return a.key === "radio" || a.key === "music" })
             onOrder: w.tell("do?c=" + c)
-            onTapped: w.openKey(app)
+            // on the home screen: large; next to an application: opens the one that plays
+            onTapped: if (w.inApp || !w.playing) w.openKey(app); else w.full = true
+            onSound: w.tune()
             stations: w.stations
             onStation: w.playStation(key)
         }
+    }
+    FullPlayer {
+        visible: w.full && w.playing !== null && !w.inApp
+        x: w.railWidth; width: parent.width - x; height: parent.height
+        n: w.playing
+        onOrder: w.tell("do?c=" + c)
+        onClose: w.full = false
+        onSound: w.tune()
+    }
+    Sound {
+        visible: w.tuning && !w.inApp
+        x: w.railWidth; width: parent.width - x; height: parent.height
+        link: Data.link
+        onClose: w.tuning = false
     }
     Keyboard {
         id: board

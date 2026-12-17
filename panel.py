@@ -2,13 +2,13 @@
 """Connects the menu on the car screen to the music that is playing. Runs inside menu.sh.
 Serves only this phone (127.0.0.1) and only those who know the key of this session.
   python3 panel.py file-for-the-address"""
-import ctypes, http.client, json, os, re, secrets, subprocess, sys, threading, time, urllib.request
+import ctypes, http.client, json, os, re, secrets, subprocess, sys, threading, time, unicodedata, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 KEY = secrets.token_urlsafe(16)
 cv = threading.Condition()
-state = {"v": 1, "kb": 0, "touch": 0, "radio": None, "player": None, "stations": None}
+state = {"v": 1, "kb": 0, "touch": 0, "radio": None, "player": None, "stations": None, "song": None}
 cmds = []            # orders for the radio application: (time, order)
 served = 0           # how many of them it has
 polls = [0, 0.0]     # radio application: requests waiting, time of the last one
@@ -23,7 +23,8 @@ def change(**k):
 
 def now():
     """What to show: what plays now, else what played last."""
-    r, p = state["radio"], state["player"]
+    r, p, s = state["radio"], state["player"], state["song"]
+    if r and s and s["url"] == r.get("url") and r.get("playing"): r = dict(r, song=s["text"], cover=s["cover"])
     for x in (r, p):
         if x and x.get("playing"): return x
     return r or p
@@ -61,6 +62,132 @@ def probe(urls):
         return [[urls[i], got[i]] for i in sorted(got) if got[i]]
 
 
+# ---- name of the song, like RDS: stations send it inside the stream ("ICY" metadata)
+def song_of(title, station=""):
+    """Clean text of a StreamTitle, "" if it is not a song."""
+    t = re.sub(r"\s+", " ", title).strip(" -")
+    m = re.search(r'text="([^"]*)"', t)            # "Artist - text="Song" song_spot=..."
+    if m: t = (t.split("text=")[0].strip(" -") + " - " + m.group(1)).strip(" -")
+    if re.search(r"adw_ad|adcontext|^https?://|\.(mp3|aac|m4a)$", t, re.I) or not re.search(r"\w", t): return ""
+    f = lambda x: re.sub(r"[^a-z0-9]", "", plain(x))
+    return "" if f(t) in ("", "unknown", "live", f(station)) else t[:160]
+
+
+def plain(t): return "".join(c for c in unicodedata.normalize("NFD", t.lower()) if not unicodedata.combining(c))
+
+
+def stream_title(u):
+    """Title the station sends now; None if it sends none at all. Reads up to the first one and closes."""
+    q = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0", "Icy-MetaData": "1"})
+    with urllib.request.urlopen(q, timeout=6) as r:
+        n = int(r.headers.get("icy-metaint") or 0)
+        if not 0 < n <= 65536: return None
+        for i in range(2):
+            if len(r.read(n)) < n: return ""
+            b = r.read(1); b = r.read(b[0] * 16) if b and b[0] else b""
+            if b:
+                try: t = b.decode()
+                except UnicodeDecodeError: t = b.decode("latin-1")
+                m = re.search(r"StreamTitle='(.*?)';(?:\s*\w+='|\s*\0|\s*$)", t, re.S)
+                return m.group(1) if m else ""
+    return ""
+
+
+covers = {}
+def cover(text):
+    """Picture of the album from Deezer's public search, "" if it is not surely this song."""
+    if text not in covers:
+        if len(covers) > 200: covers.clear()
+        covers[text] = ""
+        words = lambda t: set(re.findall(r"\w{2,}", plain(t)))
+        q = re.sub(r"[(\[].*?[)\]]|\b(feat|ft)\b.*?(?= - |$)", " ", text)
+        try:
+            with urllib.request.urlopen("https://api.deezer.com/search?limit=5&q=" + quote(re.sub(r"\s+", " ", q.replace(" - ", " "))), timeout=6) as r: l = json.load(r).get("data", [])
+            for x in l:
+                if words(x["artist"]["name"]) & words(text) and words(x["title_short"]) & words(text):
+                    covers[text] = x["album"].get("cover_big") or ""; break
+        except Exception as e: covers.pop(text); print("cover:", str(e)[:120], flush=True); return ""
+    return covers[text]
+
+
+def songs():
+    """While a station plays: asks for the title every 20 s (one block of the stream, 10 to 60 KB)."""
+    seen = None; wait = 0
+    while True:
+        time.sleep(1); r = state["radio"]; u = r.get("url") if r and r.get("playing") else None
+        if not u or not u.startswith(("http://", "https://")) or re.search(r"\.m3u8(\?|$)", u): seen = None; continue
+        if u != seen: seen = u; wait = time.time() + 3      # the sound first
+        if time.time() < wait: continue
+        wait = time.time() + 20
+        try:
+            t = stream_title(u)
+            if t is None: wait = time.time() + 86400; print("song: this station sends no titles", flush=True); continue
+            t = song_of(t, r.get("title", ""))
+        except Exception as e: wait = time.time() + 60; print("song:", str(e)[:120], flush=True); continue
+        old = state["song"]
+        if old and old["url"] == u and old["text"] == t: continue
+        change(song={"url": u, "text": t, "cover": ""}); print(time.strftime("%T"), "song:", t, flush=True)
+        if t: change(song={"url": u, "text": t, "cover": cover(t)})
+
+
+# ---- own stations and lists (stations.txt)
+def get(u):
+    """Text of a list; a live stream given by mistake is not read."""
+    with urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0"}), timeout=10) as r:
+        if re.match(r"audio/(?!.*(mpegurl|scpls))|video/", (r.headers.get("Content-Type") or "").lower()): return None
+        return r.read(3000000).decode("utf-8", "replace")
+
+
+def parse(text, base=""):
+    """Stations of an M3U or PLS list."""
+    out = []; name = logo = tags = ""
+    if re.match(r"\s*\[playlist\]", text, re.I):
+        e = dict(re.findall(r"^\s*(\w+?)\s*=\s*(.*?)\s*$", text, re.M)); e = {k.lower(): v for k, v in e.items()}
+        return [{"name": e.get("title" + k[4:]) or v, "url": v, "logo": "", "tags": ""} for k, v in e.items() if re.match(r"file\d+$", k) and v.startswith("http")]
+    if "#EXT-X-" in text: return []            # one station (HLS), not a list
+    for l in text.lstrip("\ufeff").splitlines():
+        l = l.strip()
+        if l.startswith("#EXTINF"):
+            a = dict(re.findall(r'([\w-]+)="([^"]*)"', l)); name = re.sub(r'^#EXTINF:[^,"]*(?:"[^"]*"[^,"]*)*,', "", l).strip() or a.get("tvg-name", "")
+            logo = a.get("tvg-logo", ""); tags = a.get("group-title", "")
+        elif l.startswith(("http://", "https://")):
+            out.append({"name": name or l.split("/")[2], "url": l, "logo": logo, "tags": tags}); name = logo = tags = ""
+    return out
+
+
+def own(file="stations.txt"):
+    """stations.txt: "Name | address" for one station, only an address for a whole list."""
+    out = []; bad = []
+    try: lines = open(file, encoding="utf-8").read().splitlines()
+    except OSError: return {"stations": [], "bad": []}
+    for l in lines:
+        l = l.strip()
+        if not l or l[0] == "#": continue
+        p = [x.strip() for x in l.split("|")]
+        if len(p) > 1 and p[1].startswith(("http://", "https://")): out.append({"name": p[0], "url": p[1], "logo": p[2] if len(p) > 2 else "", "tags": ""})
+        elif p[0].startswith(("http://", "https://")):
+            try: t = get(p[0]); x = parse(t) if t else []
+            except Exception as e: x = []; print("list:", p[0], str(e)[:120], flush=True)
+            out += x
+            if not x: bad.append(p[0])
+        else: bad.append(l)
+    return {"stations": out[:3000], "bad": bad}
+
+
+# ---- equalizer (eq/parec.c reads the file)
+EQ = os.environ.get("LINAUTO_EQ") or "eq.conf"
+def sound(new=None):
+    try: x = json.load(open(EQ))
+    except (OSError, ValueError): x = {}
+    ok = lambda g: isinstance(g, list) and len(g) == 5 and all(isinstance(v, (int, float)) and abs(v) <= 12 for v in g)
+    x = {"name": str(x.get("name", "Flat"))[:20], "gains": x["gains"] if ok(x.get("gains")) else [0] * 5, "custom": x["custom"] if ok(x.get("custom")) else [0] * 5}
+    if new and ok(new.get("gains")) and ok(new.get("custom")):
+        x = {"name": str(new["name"])[:20], "gains": new["gains"], "custom": new["custom"]}
+        with open(EQ + ".new", "w") as f: json.dump(x, f)
+        os.replace(EQ + ".new", EQ)
+    return x
+
+
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, *a): pass
@@ -76,6 +203,8 @@ class H(BaseHTTPRequestHandler):
             x = json.loads(q["j"]); change(radio=dict(x, app="radio") if x else None)
         elif what == "probe":
             return self.reply(200, {"yes": probe([str(u) for u in json.loads(q["j"])][:12])})
+        elif what == "own": return self.reply(200, own())
+        elif what == "eq": return self.reply(200, sound(json.loads(q["j"]) if "j" in q else None))
         elif what == "kb":
             change(kb=state["kb"] + 1)
         elif what == "stations":       # favourites, for the list in the panel
@@ -168,5 +297,6 @@ s = ThreadingHTTPServer(("127.0.0.1", 0), H); s.daemon_threads = True
 f = sys.argv[1]; fd = os.open(f + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 os.write(fd, ("http://127.0.0.1:%d/%s" % (s.server_port, KEY)).encode()); os.close(fd); os.replace(f + ".new", f)
 threading.Thread(target=watch, daemon=True).start()
+threading.Thread(target=songs, daemon=True).start()
 if len(sys.argv) > 2: threading.Thread(target=touches, daemon=True).start()
 s.serve_forever()

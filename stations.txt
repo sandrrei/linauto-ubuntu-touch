@@ -1,0 +1,7 @@
+# Own stations and lists for the Radio application ("My lists").
+#   Name | address            one station
+#   Name | address | logo     one station with a picture
+#   address                   a whole list of another site (M3U or PLS)
+# Example (without the #):
+# My station | https://example.org/live.mp3
+# https://example.org/all-stations.m3u

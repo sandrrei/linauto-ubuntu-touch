@@ -4,8 +4,10 @@ import QtMultimedia 5.6
 import Qt.labs.settings 1.0
 import "sizes.js" as Size
 
-// Live Portuguese radio stations, without a browser. List and logos: the public
-// Radio Browser directory. Favourites and logos are kept on the phone.
+// Live radio stations, without a browser. List and logos: the public Radio Browser
+// directory, one country at a time; search and genres also find the rest of the
+// world. Own stations and lists of other sites: stations.txt. Favourites and logos
+// are kept on the phone.
 Window {
     id: w
     visible: true
@@ -28,13 +30,22 @@ Window {
         .concat(["https://de1.api.radio-browser.info", "https://de2.api.radio-browser.info", "https://all.api.radio-browser.info"])
 
     Settings { id: store; fileName: "radios-linauto.conf"; property string favourites: ""; property string directory: ""
-        property string known: ""; property int extras: 0 }
+        property string known: ""; property int extras: 0
+        property string country: ""; property string countryName: ""; property double updated: 0 }
+    readonly property string country: store.country
+    property bool home: country === "PT"      // the first favourites above are Portuguese
+    property bool picking: false   // choosing the country
+    property var countries: []     // {code, name, n}
+    property var mine: []          // stations.txt
+    property bool updating: false
+    property string told: ""       // result of the last update
     property var good: ({})        // per station, the address that played last time
     property string query: ""      // search text
     property var abroad: []        // results from other countries
     property string abroadFor: ""
     // frequent choices: searched in name and genre
-    readonly property var chips: [["Most played", ""], ["Latin", "latin"], ["Rock", "rock"], ["80s", "80"], ["90s", "90"], ["Dance", "dance"], ["Fado", "fado"], ["Jazz", "jazz"], ["Classical", "classic"], ["News", "news"]]
+    readonly property var chips: [["Most played", ""], ["Latin", "latin"], ["Rock", "rock"], ["80s", "80"], ["90s", "90"], ["Dance", "dance"], ["Fado", "fado"], ["Jazz", "jazz"], ["Classical", "classic"], ["News", "news"], ["My lists", ""]]
+    readonly property int mineChip: chips.length - 1
     property int chip: 0
 
     function plain(n) {
@@ -46,32 +57,79 @@ Window {
         var h = 0; for (i = 0; i < s.key.length; i++) h = (h * 31 + s.key.charCodeAt(i)) % 360
         return Qt.hsla(h / 360, 0.5, 0.32, 1)
     }
-    function load(i) {
-        if (i >= hosts.length) {
-            if (!all.length && !favs.length) note = "No internet. Trying again soon."
-            console.log("RADIO no directory"); again.restart(); return
-        }
+    function get(path, ready, i) { // asks the directory, the next server if one fails
+        i = i || 0; if (i >= hosts.length) { ready(null); return }
         var x = new XMLHttpRequest(), done = false
         x.onreadystatechange = function () {
             if (x.readyState !== XMLHttpRequest.DONE || done) return
             done = true
-            var list
-            try { list = JSON.parse(x.responseText) } catch (e) { console.log("RADIO", hosts[i], "status", x.status); load(i + 1); return }
-            group(list)
+            var l = null; try { l = JSON.parse(x.responseText) } catch (e) { console.log("RADIO", hosts[i], "status", x.status) }
+            if (Array.isArray(l)) ready(l); else get(path, ready, i + 1)
         }
-        x.open("GET", hosts[i] + "/json/stations/bycountrycodeexact/PT?hidebroken=false&order=clickcount&reverse=true&limit=3000")
-        x.send()
+        x.open("GET", hosts[i] + "/json/" + path); x.send()
     }
-    Timer { id: again; interval: 15000; onTriggered: w.load(0) }
+    function load() {
+        if (!country) return
+        var c = country; updating = true; told = ""
+        get("stations/bycountrycodeexact/" + c + "?hidebroken=" + (home ? "false" : "true") + "&order=clickcount&reverse=true&limit=1500", function (l) {
+            if (c !== country) return
+            updating = false
+            if (!l) { if (!all.length && !favs.length) note = "No internet. Trying again soon."
+                told = "No answer from the directory"; console.log("RADIO no directory"); again.restart(); return }
+            again.stop(); group(l); store.updated = Date.now(); told = "Updated now"
+        })
+        loadMine()
+    }
+    // Once a day by itself (over half a megabyte), or with the Update button
+    function due() { return !all.length || !favs.every(function (f) { return f.ids || f.own }) || Date.now() - store.updated > 20 * 3600000 }
+    function when() {
+        if (updating) return "Updating…"
+        if (told) return told
+        if (!store.updated) return ""
+        var d = new Date(store.updated); return "Updated " + (d.toDateString() === new Date().toDateString() ? "today " + Qt.formatTime(d, "hh:mm") : Qt.formatDate(d, "d MMM"))
+    }
+    function loadMine() {
+        if (!link) return
+        var x = new XMLHttpRequest()
+        x.onreadystatechange = function () {
+            if (x.readyState !== XMLHttpRequest.DONE) return
+            var o; try { o = JSON.parse(x.responseText) } catch (e) { return }
+            var r = merge(o.stations.map(function (s) { return { name: s.name, url: s.url, favicon: s.logo, tags: s.tags, countrycode: "own" } }), {})
+            r.forEach(function (s) { s.own = true; s.land = "" })
+            mine = r; if (o.bad.length) console.log("RADIO lists not read:", o.bad.join(" "))
+            favs = favs.map(function (f) { var n = f.own ? r.filter(function (s) { return s.key === f.key })[0] : null; return n || f }); save()
+            if (r.length) console.log("RADIO own stations", r.length)
+        }
+        x.open("GET", link + "/own"); x.send()
+    }
+    function nice(n) { return n.replace(/^The /, "").replace("United Kingdom Of Great Britain And Northern Ireland", "United Kingdom").replace("Bolivarian Republic Of ", "").replace(/ Of /g, " of ").replace(/ And /g, " and ") }
+    function askCountry() {              // list of countries
+        picking = true; choosing = true; field.text = ""; note = ""
+        if (countries.length) return
+        get("countries?hidebroken=true", function (l) {
+            if (!l) { note = "No internet"; return }
+            countries = l.filter(function (c) { return /^[A-Z]{2}$/.test(c.iso_3166_1) && c.stationcount > 0 })
+                .map(function (c) { return { code: c.iso_3166_1, name: nice(c.name), n: c.stationcount } }).sort(function (a, b) { return a.name < b.name ? -1 : 1 })
+        })
+    }
+    function choose(c) {
+        picking = false; field.text = ""; field.focus = false
+        if (c.code === country) return
+        console.log("RADIO country", c.code)
+        all = []; letter = ""; chip = 0; store.country = c.code; store.countryName = c.name; load()
+    }
+    readonly property var lands: { var q = words(query); return countries.filter(function (c) { var n = words(c.name).join(" "); return q.every(function (x) { return n.indexOf(x) >= 0 }) }) }
+    Timer { id: again; interval: 15000; onTriggered: w.load() }
     // joins repeated entries of a station: they stay as spare addresses
-    function merge(list, by, abroad) {
+    function merge(list, by) {
         var r = []
         list = list.filter(function (s) { return !s.hls }).concat(list.filter(function (s) { return s.hls }))   // HLS only as a last resort
         list.forEach(function (s) {
             var name = s.name.replace(/\s+/g, " ").trim(), u = s.url_resolved || s.url
             if (!name || !u) return
-            var k = plain(name) + (abroad ? "@" + (s.countrycode || "") : ""), g = by[k]
-            if (!g) { g = by[k] = { key: k, name: name, urls: [], logo: "", clicks: 0, tags: "", off: true, land: abroad ? s.countrycode || s.country || "" : "" }; r.push(g) }
+            var cc = s.countrycode || "", k = plain(name) + (cc === "PT" ? "" : "@" + cc), g = by[k]      // Portugal without code: keys of older favourites
+            if (!g) { g = by[k] = { key: k, name: name, urls: [], logo: "", clicks: 0, tags: "", off: true, ids: [], cc: cc, land: cc === country ? "" : cc }; r.push(g) }
+            if (s.stationuuid && g.ids.length < 5) g.ids.push(s.stationuuid)
             if (g.urls.indexOf(u) < 0 && g.urls.length < 5) g.urls.push(u)
             if (!g.logo && /^https?:/.test(s.favicon || "")) g.logo = s.favicon
             g.clicks += s.clickcount || 0
@@ -82,44 +140,80 @@ Window {
         return r
     }
     function group(list) {
-        var by = {}, r = merge(list, by, false)
-        if (by.rfm) by.rfm.urls.splice(1, 0, "https://playerservices.streamtheworld.com/api/livestream-redirect/RFM_SC")
-        start.forEach(function (d) { if (by[plain(d[0])]) by[plain(d[0])].name = d[0] })
+        var by = {}, r = merge(list, by)
+        if (home) {
+            if (by.rfm) by.rfm.urls.splice(1, 0, "https://playerservices.streamtheworld.com/api/livestream-redirect/RFM_SC")
+            start.forEach(function (d) { if (by[plain(d[0])]) by[plain(d[0])].name = d[0] })
+        }
         all = r; store.directory = JSON.stringify(r); note = ""
-        if (!store.favourites) favs = start.map(function (d) { return by[plain(d[0])] }).filter(function (g) { return g })
+        if (!store.favourites) favs = home ? start.map(function (d) { return by[plain(d[0])] }).filter(function (g) { return g }) : r.slice(0, 12)
         else favs = favs.map(function (f) { return by[f.key] || f })     // new addresses
-        if (store.extras < 2) {    // once: Latina and RFM Rock, if they exist
+        if (home && store.extras < 2) {    // once: Latina and RFM Rock, if they exist
             var add = (store.extras < 1 ? [/^rfmlatin/, /^rfm(onthe)?rock/] : []).concat([/^cidadelatina/, /^latina$/]).map(function (e) { return r.filter(function (g) { return e.test(g.key) && !g.off })[0] })
-                .filter(function (g) { return g && !isFav(g.key) })
+                .filter(function (g) { return g && !isFav(g) })
             favs = favs.concat(add); store.extras = 2; console.log("RADIO added", add.map(function (g) { return g.name }).join(", "))
         }
-        save(); warm.restart()
+        save(); warm.restart(); renew(by)
         console.log("RADIO found", r.length, "favourites", favs.length, "with logo", r.filter(function (g) { return g.logo }).length)
     }
+    // Favourites that are not in the list of this country (other countries, or the
+    // station has a new name): asks for them by their number in the directory, which
+    // never changes. Without a number (older favourites): by their address.
+    function renew(by) {
+        var rest = favs.filter(function (f) { return !by[f.key] && !f.own }), ids = []
+        rest.forEach(function (f) { if (f.ids && f.ids.length) ids = ids.concat(f.ids); else get("stations/byurl?url=" + encodeURIComponent(f.urls[0]), function (l) { if (l) fresh(f.key, l) }) })
+        if (ids.length) get("stations/byuuid?uuids=" + ids.join(","), function (l) {
+            if (!l) return
+            rest.forEach(function (f) { if (f.ids && f.ids.length) fresh(f.key, l.filter(function (s) { return f.ids.indexOf(s.stationuuid) >= 0 })) })
+        })
+    }
+    function fresh(key, l) {
+        favs = favs.map(function (f) {
+            if (f.key !== key) return f
+            var n = JSON.parse(JSON.stringify(f)), u = []
+            if (!l.length && !n.ids) { n.ids = []; return n }      // not in the directory under this address
+            n.off = !l.some(function (s) { return s.lastcheckok !== 0 })       // also when the directory removed it
+            l.forEach(function (s) { var a = s.url_resolved || s.url; if (a && u.indexOf(a) < 0) u.push(a) })
+            if (l.length) { n.ids = l.map(function (s) { return s.stationuuid }); n.cc = l[0].countrycode || ""; n.land = n.cc === country ? "" : n.cc; if (!n.logo && /^https?:/.test(l[0].favicon || "")) n.logo = l[0].favicon }
+            if (u.length) { if (u.join() !== f.urls.join()) console.log("RADIO new address", f.name, u[0]); n.urls = u }
+            if (n.off) console.log("RADIO not answering", f.name)
+            return n
+        }); save()
+    }
     function save() { if (favs.length || store.favourites) store.favourites = JSON.stringify(favs) }
-    function isFav(k) { return favs.some(function (f) { return f.key === k }) }
+    function same(a, b) { return a.key === b.key || (a.ids || []).some(function (i) { return (b.ids || []).indexOf(i) >= 0 }) }
+    function isFav(s) { return favs.some(function (f) { return same(f, s) }) }
     function toggle(s) {
-        favs = isFav(s.key) ? favs.filter(function (f) { return f.key !== s.key }) : favs.concat([s])
-        store.favourites = JSON.stringify(favs); console.log("RADIO favourite", s.name, isFav(s.key))
+        favs = isFav(s) ? favs.filter(function (f) { return !same(f, s) }) : favs.concat([s])
+        store.favourites = JSON.stringify(favs); console.log("RADIO favourite", s.name, isFav(s))
     }
     function words(q) { return q.toLowerCase().split(/\s+/).filter(function (x) { return x }).map(function (x) { return x.replace(/[áàâã]/g, "a").replace(/[éê]/g, "e").replace(/í/g, "i").replace(/[óôõ]/g, "o").replace(/ú/g, "u").replace(/ç/g, "c") }) }
     function find(q) {             // all words, in name or genre; names first
         var ws = words(q)
         function has(t) { return ws.every(function (x) { return t.indexOf(x) >= 0 }) }
         var n = [], g = []
-        all.forEach(function (s) { var name = words(s.name).join(" "); if (has(name)) n.push(s); else if (has(name + " " + (s.tags || ""))) g.push(s) })
+        all.concat(mine).forEach(function (s) { var name = words(s.name).join(" "); if (has(name)) n.push(s); else if (has(name + " " + (s.tags || ""))) g.push(s) })
         return n.concat(g)
     }
     onQueryChanged: { letter = ""; chip = 0; far.restart() }
-    Timer { id: far; interval: 900; onTriggered: {
-        var q = w.query.trim(); if (q.length < 3) { w.abroad = []; w.abroadFor = ""; return }
-        var x = new XMLHttpRequest()
-        x.onreadystatechange = function () {
-            if (x.readyState !== XMLHttpRequest.DONE || q !== w.query.trim()) return
-            try { w.abroad = w.merge(JSON.parse(x.responseText).filter(function (s) { return s.countrycode !== "PT" }), {}, true); w.abroadFor = q } catch (e) { w.abroad = [] }
+    onChipChanged: if (chip) far.restart()
+    readonly property string wanted: query.trim() || chips[chip][1]
+    Timer { id: far; interval: w.chip ? 50 : 900; onTriggered: {      // the rest of the world, by name and by genre
+        var q = w.wanted; if (w.picking || q.length < (w.chip ? 2 : 3)) { w.abroad = []; w.abroadFor = ""; return }
+        if (q === w.abroadFor) return
+        w.abroad = []; w.abroadFor = q
+        var got = [], left = w.chip ? 1 : 2
+        function take(l) {
+            if (q !== w.wanted) return
+            if (l) got = got.concat(l.filter(function (s) { return s.countrycode !== w.country && !got.some(function (g) { return g.stationuuid === s.stationuuid }) }))
+            else w.abroadFor = ""
+            left--; if (!left) w.abroad = w.merge(got, {})
         }
-        x.open("GET", w.hosts[0] + "/json/stations/search?hidebroken=true&order=clickcount&reverse=true&limit=60&name=" + encodeURIComponent(q)); x.send() } }
-    readonly property var shown: query.trim() ? find(query).concat(abroad) : chip ? find(chips[chip][1]) : letter ? all.filter(function (s) { return letter === "0" ? /^[^a-z]/.test(s.key) : s.key.charAt(0) === letter }) : all
+        var p = "?hidebroken=true&order=clickcount&reverse=true&limit=80&"
+        if (!w.chip) w.get("stations/search" + p + "name=" + encodeURIComponent(q), take)
+        w.get("stations/search" + p + "tag=" + encodeURIComponent(q), take) } }
+    readonly property var shown: query.trim() ? find(query).concat(abroad) : chip === mineChip ? mine : chip ? find(chips[chip][1]).concat(abroad)
+        : letter ? all.filter(function (s) { return letter === "0" ? /^[^a-z]/.test(s.key) : s.key.charAt(0) === letter }) : all
 
     // First the address that played last time. Without one, all are asked at the
     // same time: a dead address no longer costs 15 seconds.
@@ -208,7 +302,7 @@ Window {
     function tell() { if (link) news.restart() }
     Timer { id: news; interval: 80; onTriggered: {
         var s = w.current || w.last, x = new XMLHttpRequest()
-        x.open("GET", w.link + "/radio?j=" + encodeURIComponent(JSON.stringify(s ? { key: s.key, title: s.name, sub: w.current ? (w.note || "Live") : "Stopped", art: s.logo, playing: w.current !== null, skip: w.favs.length > 1 } : null))); x.send() } }
+        x.open("GET", w.link + "/radio?j=" + encodeURIComponent(JSON.stringify(s ? { key: s.key, title: s.name, sub: w.current ? (w.note || "Live") : "Stopped", art: s.logo, url: w.current && w.live ? w.order[w.attempt] : "", playing: w.current !== null, skip: w.favs.length > 1 } : null))); x.send() } }
     onFavsChanged: if (link) share.restart()
     Timer { id: share; interval: 300; onTriggered: {       // the list in the panel
         var x = new XMLHttpRequest(); x.open("GET", w.link + "/stations?j=" + encodeURIComponent(JSON.stringify(w.favs.map(function (f) { return { key: f.key, name: f.name, logo: f.logo } })))); x.send() } }
@@ -218,7 +312,7 @@ Window {
             if (x.readyState !== XMLHttpRequest.DONE) return
             var r; try { r = JSON.parse(x.responseText) } catch (e) { hear.v = -1; hear.interval = 3000; hear.restart(); return }
             r.c.forEach(function (c) { console.log("RADIO order", c)
-                if (c.indexOf("play:") === 0) { var t = w.favs.concat(w.all).filter(function (s) { return s.key === c.slice(5) })[0]; if (t) w.play(t) } else if (c === "pause") w.quiet(); else if (c === "play") { if (!w.current && w.last) w.play(w.last) } else if (c === "next") w.step(1); else if (c === "prev") w.step(-1) })
+                if (c.indexOf("play:") === 0) { var t = w.favs.concat(w.all, w.mine).filter(function (s) { return s.key === c.slice(5) })[0]; if (t) w.play(t) } else if (c === "pause") w.quiet(); else if (c === "play") { if (!w.current && w.last) w.play(w.last) } else if (c === "next") w.step(1); else if (c === "prev") w.step(-1) })
             hear.v = r.v; hear.interval = 30; hear.restart()
         }
         x.open("GET", link + "/cmd?v=" + v); x.send()
@@ -302,7 +396,16 @@ Window {
         try { if (store.directory) all = JSON.parse(store.directory) } catch (e) {}
         try { if (store.favourites) favs = JSON.parse(store.favourites) } catch (e) {}
         try { if (store.known) good = JSON.parse(store.known) } catch (e) {}
-        load(0); if (link) listen(-1)
+        // older versions knew only Portugal; a new installation starts with the
+        // country of the phone's language, or asks
+        if (!store.country) {
+            var m = /_([A-Z]{2})/.exec(Qt.locale().name), l = Qt.application.arguments.filter(function (a) { return a.indexOf("country=") === 0 })[0]
+            if (store.favourites || store.directory) { store.country = "PT"; store.countryName = "Portugal" }
+            else if (l || (m && Qt.locale().name !== "C" && !/^en_US/.test(Qt.locale().name))) { store.country = l ? l.slice(8) : m[1]; store.countryName = l ? store.country : Qt.locale().nativeCountryName }
+            else askCountry()
+        }
+        if (due()) load(); else loadMine()
+        if (link) listen(-1)
     }
 
     function search() {
@@ -321,9 +424,9 @@ Window {
         StationLogo { id: nowLogo; visible: w.current !== null; x: 20; width: 80; height: 80; anchors.verticalCenter: parent.verticalCenter; station: w.current }
         Column {
             x: w.current ? 120 : 28; anchors.verticalCenter: parent.verticalCenter; width: buttons.x - x - 16
-            Text { color: "white"; font.pixelSize: 38; width: parent.width; elide: Text.ElideRight; text: w.current ? w.current.name : w.choosing ? "All stations" : "Radio" }
+            Text { color: "white"; font.pixelSize: 38; width: parent.width; elide: Text.ElideRight; text: w.picking ? "Choose a country" : w.current ? w.current.name : w.choosing ? "All stations" : "Radio" }
             Text { color: w.live ? "#6fdc8c" : "#c3cad1"; font.pixelSize: 24; width: parent.width; elide: Text.ElideRight
-                text: w.note || (w.choosing ? (ui.width < 800 ? w.shown.length + " stations" : w.shown.length + " stations. Tap the star to keep one.") : w.favs.length ? "Your favourites" : "No favourites yet: tap All") }
+                text: w.note || (w.picking ? (w.countries.length ? w.lands.length + " countries" : "Loading…") : w.choosing ? w.shown.length + " stations. " + (w.chip || w.query.trim() ? "Tap the star to keep one." : w.when()) : w.favs.length ? "Your favourites" : "No favourites yet: tap All") }
         }
         Row {
             id: buttons
@@ -339,9 +442,15 @@ Window {
                 MouseArea { id: look; anchors.fill: parent; onClicked: w.search() }
             }
             Rectangle {
+                visible: w.choosing && !w.picking && !(w.current && ui.width < 900); width: 76; height: 76; radius: 16; color: upd.pressed ? "#e95420" : "#2c343d"
+                Canvas { anchors.centerIn: parent; width: 44; height: 44; opacity: w.updating ? 0.4 : 1
+                    onPaint: { var c = getContext("2d"); c.strokeStyle = "white"; c.fillStyle = "white"; c.lineWidth = 5; c.beginPath(); c.arc(22, 22, 15, -0.5, 4.6); c.stroke(); c.beginPath(); c.moveTo(21, 0); c.lineTo(34, 8); c.lineTo(21, 16); c.closePath(); c.fill() } }
+                MouseArea { id: upd; anchors.fill: parent; enabled: !w.updating; onClicked: w.load() }
+            }
+            Rectangle {
                 width: ui.width < 800 ? 122 : 150; height: 76; radius: 16; color: pick.pressed ? "#e95420" : w.choosing ? "#2e7d4f" : "#2c343d"
                 Text { anchors.centerIn: parent; color: "white"; font.pixelSize: ui.width < 800 ? 22 : 26; text: w.choosing ? "Favourites" : "All" }
-                MouseArea { id: pick; anchors.fill: parent; onClicked: { w.choosing = !w.choosing; w.letter = ""; w.chip = 0; field.text = ""; field.focus = false } }
+                MouseArea { id: pick; anchors.fill: parent; onClicked: { w.choosing = w.picking ? false : !w.choosing; w.picking = false; w.letter = ""; w.chip = 0; field.text = ""; field.focus = false } }
             }
         }
     }
@@ -363,6 +472,10 @@ Window {
                 selected: w.current !== null && s !== undefined && w.current.key === s.key
                 onTapped: w.play(s)
             }
+            Rectangle {            // the directory could not open it
+                visible: s !== undefined && s.off === true; x: 8; y: 8; width: off.implicitWidth + 16; height: 30; radius: 8; color: "#b3261e"
+                Text { id: off; anchors.centerIn: parent; color: "white"; font.pixelSize: 18; text: "offline?" }
+            }
         }
     }
 
@@ -374,7 +487,7 @@ Window {
             id: box
             visible: field.activeFocus || field.text !== ""
             x: 16; y: 8; width: parent.width - 32; height: visible ? 56 : 0; radius: 12; color: "#232a31"; border.width: 2; border.color: field.activeFocus ? "#e95420" : "#3a434c"
-            Text { anchors.verticalCenter: parent.verticalCenter; x: 18; color: "#7d8891"; font.pixelSize: 26; text: "Name or genre, e.g. rfm rock"; visible: field.text === "" }
+            Text { anchors.verticalCenter: parent.verticalCenter; x: 18; color: "#7d8891"; font.pixelSize: 26; text: w.picking ? "Name of the country" : "Name or genre, all countries"; visible: field.text === "" }
             TextInput { id: field; x: 18; width: parent.width - 90; anchors.verticalCenter: parent.verticalCenter; color: "white"; font.pixelSize: 28; clip: true; onTextChanged: w.query = text }
             MouseArea { anchors.fill: parent; onClicked: w.search() }
             Item { width: 64; height: parent.height; anchors.right: parent.right
@@ -383,13 +496,19 @@ Window {
         }
         Flickable {                // genres and first letter of the name
             id: letters
-            visible: !box.visible; height: visible ? 62 : 0; y: box.visible ? box.y + box.height + 8 : 0
+            visible: !box.visible && !w.picking; height: visible ? 62 : 0; y: box.visible ? box.y + box.height + 8 : 0
             width: parent.width; contentWidth: lrow.width + 32; clip: true
             Row {
                 id: lrow; x: 16; y: 8; spacing: 8
+                Rectangle {        // country
+                    width: land.implicitWidth + 32; height: 48; radius: 12; color: cty.pressed ? "#e95420" : "#2e5a7d"
+                    Text { id: land; anchors.centerIn: parent; color: "white"; font.pixelSize: 22; text: (store.countryName || store.country || "Country") + "  ▾" }
+                    MouseArea { id: cty; anchors.fill: parent; onClicked: w.askCountry() }
+                }
                 Repeater {
                     model: w.chips
                     Rectangle {
+                        visible: index !== w.mineChip || w.mine.length > 0
                         width: ct.implicitWidth + 32; height: 48; radius: 12; color: w.letter === "" && w.chip === index ? "#e95420" : "#2c343d"
                         Text { id: ct; anchors.centerIn: parent; color: "white"; font.pixelSize: 22; text: modelData[0] }
                         MouseArea { anchors.fill: parent; onClicked: { w.letter = ""; w.chip = index; list.positionViewAtBeginning() } }
@@ -408,6 +527,7 @@ Window {
         }
         GridView {
             id: list
+            visible: !w.picking
             anchors { left: parent.left; right: parent.right; top: letters.bottom; bottom: parent.bottom; leftMargin: 16 }
             clip: true
             cellWidth: Math.floor(width / (width < 800 ? 1 : 2)); cellHeight: 94
@@ -415,7 +535,7 @@ Window {
             delegate: Item {
                 width: list.cellWidth; height: list.cellHeight
                 property var s: w.shown[index]
-                property bool fav: s !== undefined && w.isFav(s.key)
+                property bool fav: s !== undefined && w.isFav(s)
                 Rectangle {
                     anchors { fill: parent; rightMargin: 14; bottomMargin: 10 }
                     radius: 14; color: row.pressed ? "#38424c" : w.current && s && w.current.key === s.key ? "#2e4a3a" : "#1e242a"
@@ -429,6 +549,22 @@ Window {
                         Text { anchors.centerIn: parent; font.pixelSize: 46; color: fav ? "#ffc83d" : "#66707a"; text: fav ? "★" : "☆" }
                         MouseArea { anchors.fill: parent; onClicked: w.toggle(s) }
                     }
+                }
+            }
+        }
+        GridView {                 // countries
+            id: world
+            visible: w.picking
+            anchors { left: parent.left; right: parent.right; top: letters.bottom; bottom: parent.bottom; leftMargin: 16; topMargin: 8 }
+            clip: true; cellWidth: Math.floor(width / Math.max(2, Math.floor(width / 330))); cellHeight: 78; model: w.picking ? w.lands.length : 0
+            delegate: Item {
+                width: world.cellWidth; height: world.cellHeight
+                property var c: w.lands[index]
+                Rectangle {
+                    anchors { fill: parent; rightMargin: 12; bottomMargin: 10 } radius: 14; color: cm.pressed ? "#38424c" : c && c.code === w.country ? "#2e4a3a" : "#1e242a"
+                    Text { anchors { left: parent.left; leftMargin: 18; right: cn.left; rightMargin: 8; verticalCenter: parent.verticalCenter } color: "white"; font.pixelSize: 24; elide: Text.ElideRight; text: c ? c.name : "" }
+                    Text { id: cn; anchors { right: parent.right; rightMargin: 16; verticalCenter: parent.verticalCenter } color: "#7d8891"; font.pixelSize: 20; text: c ? c.n : "" }
+                    MouseArea { id: cm; anchors.fill: parent; onClicked: w.choose(c) }
                 }
             }
         }

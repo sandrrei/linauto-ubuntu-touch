@@ -7,6 +7,7 @@
 /gl/egl/
 /gl/fallback/
 /gl/*.so
+/eq/parec
 /licenses/
 /build/
 __pycache__/

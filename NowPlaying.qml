@@ -11,7 +11,9 @@ Rectangle {
     signal order(string c)
     signal tapped(string app)
     signal station(string key)
+    signal sound()                 // equalizer
 
+    readonly property bool hasCover: n !== null && /^https?:/.test(n.cover || "")
     ListView {
         id: pages
         anchors { fill: parent; bottomMargin: 26 }
@@ -33,13 +35,14 @@ Rectangle {
                 Rectangle {
                     id: cover; y: 16; width: 140; height: 140; radius: 18; anchors.horizontalCenter: parent.horizontalCenter
                     color: img.status === Image.Ready ? "#f6f7f8" : "#e95420"; clip: true
-                    Image { id: img; anchors { fill: parent; margins: t.n && t.n.app === "radio" ? 10 : 0 } asynchronous: true; smooth: true; fillMode: Image.PreserveAspectFit
-                        source: t.n && /^(file|https?|image):/.test(t.n.art || "") ? t.n.art : "" }
+                    Image { id: img; anchors { fill: parent; margins: t.n && t.n.app === "radio" && !t.hasCover ? 10 : 0 } asynchronous: true; smooth: true; fillMode: Image.PreserveAspectFit
+                        source: t.hasCover ? t.n.cover : t.n && /^(file|https?|image):/.test(t.n.art || "") ? t.n.art : "" }
                     Image { visible: img.status !== Image.Ready; anchors.centerIn: parent; width: 88; height: 88; sourceSize.width: 88; sourceSize.height: 88; source: "radio.svg" }
                 }
-                Text { id: title; anchors { left: parent.left; right: parent.right; margins: 14 } y: 166; horizontalAlignment: Text.AlignHCenter; color: "white"; font.pixelSize: 28; maximumLineCount: 2; wrapMode: Text.Wrap; elide: Text.ElideRight; lineHeight: 0.9; text: t.n ? t.n.title : "" }
-                Text { anchors { left: parent.left; right: parent.right; margins: 14; top: title.bottom; topMargin: 4 } horizontalAlignment: Text.AlignHCenter; color: t.n && t.n.playing ? "#6fdc8c" : "#c3cad1"; font.pixelSize: 22; elide: Text.ElideRight; text: t.n ? t.n.sub : "" }
+                Text { id: title; anchors { left: parent.left; right: parent.right; margins: 14 } y: 166; horizontalAlignment: Text.AlignHCenter; color: "white"; font.pixelSize: 28; maximumLineCount: t.n && t.n.song ? 1 : 2; wrapMode: Text.Wrap; elide: Text.ElideRight; lineHeight: 0.9; text: t.n ? t.n.title : "" }
+                Text { anchors { left: parent.left; right: parent.right; margins: 14; top: title.bottom; topMargin: 4 } horizontalAlignment: Text.AlignHCenter; color: t.n && t.n.playing ? "#6fdc8c" : "#c3cad1"; font.pixelSize: 22; maximumLineCount: 3; wrapMode: Text.Wrap; elide: Text.ElideRight; text: t.n ? t.n.song || t.n.sub : "" }
                 MouseArea { width: parent.width; height: parent.height - 116; onClicked: t.tapped(t.n.app) }
+                SoundButton { anchors { right: parent.right; top: parent.top; margins: 10 } width: 52; height: 52; onTapped: t.sound() }
                 Row {
                     anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom; bottomMargin: 10 }
                     spacing: 14

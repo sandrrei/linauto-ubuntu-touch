@@ -69,7 +69,10 @@ stats() { while kill -0 $$ 2>/dev/null && [ ! -e run/stop ]; do
   sleep 5; done; }
 OUT0=$(LC_ALL=C pactl info 2>/dev/null | sed -n 's/^Default Sink: //p')
 { [ "$MODE" = car ] || [ -n "$APP" ]; } && export RUST_LOG=info,linauto_compositor=debug
-dbus-run-session -- bin/linauto-session --config run/car.toml > run/car-linauto.log 2>&1 & L=$!
+# equalizer: eq/parec filters what the real parec records (without it: no equalizer)
+export LINAUTO_EQ=$D/eq.conf; EQP=$PATH
+[ -f eq/parec ] && chmod +x eq/parec && { timeout 5 eq/parec --version >/dev/null 2>&1 && EQP=$D/eq:$PATH || echo "  equalizer does not start here: left out"; }
+PATH=$EQP dbus-run-session -- bin/linauto-session --config run/car.toml > run/car-linauto.log 2>&1 & L=$!
 sleep 2
 kill -0 $L 2>/dev/null || { echo "linauto did not start:"; tail -3 run/car-linauto.log; exit 1; }
 [ -n "$APP" ] || chime >/dev/null 2>&1 &

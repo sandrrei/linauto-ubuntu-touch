@@ -90,8 +90,25 @@ Before the car: pair the phone with the radio by Bluetooth and open ZLink5 on it
 The applications in the menu are in `menu.txt`, the sizes in `sizes.js`.
 `car.sh install` is only for the Pixel Fold port (adds an entry to its `fx` menu).
 
-The station list of `radio.qml` is made for Portugal (favourites and the
-country in the search); stations of other countries can be found by name.
+### Radio stations
+
+The button **All** shows the stations of one country (button with the name of the
+country). Search and genres also find stations of the rest of the world. The star
+keeps a station in the favourites. The list is renewed once a day or with the
+round arrow; favourites get their new address even if the station changed its name,
+and are marked "offline?" when the directory cannot open them.
+
+Own stations, and M3U or PLS lists of other sites, go in `stations.txt` ("My lists").
+
+Stations that send the title of the song inside the stream (not HLS) show it, with
+the cover of the album. A tap on the picture on the home screen shows it large.
+
+### Sound
+
+The button with three sliders opens the equalizer (5 bands, 7 ready-made sounds and
+one of your own). It changes everything the car plays. `eq/parec.c` does it: it
+stands in front of PulseAudio's `parec`. Without `eq/parec` there is no equalizer
+and the sound passes as before.
 
 ## What it does to the phone
 
@@ -105,6 +122,8 @@ country in the search); stations of other countries can be found by name.
 ## Network and privacy
 
 - Stations: [Radio Browser](https://www.radio-browser.info) and the servers of the stations.
+- Covers: the title of the song is sent to [Deezer](https://developers.deezer.com)'s public search.
+  While a station plays, its title is asked every 20 s.
 - Weather: [Open-Meteo](https://open-meteo.com), with the position rounded to 0.1 degree (about 10 km).
 - `results-*.tar.gz`, `car-*.tar.gz` and `run/` hold a recording of the car connection: identity
   of the car and the phone, network names and possibly the position. **Do not publish them**, also
@@ -117,7 +136,9 @@ country in the search); stations of other countries can be found by name.
 | `patches/` | changes to linauto, for commit `29e72d39` (0.5.0) |
 | `car.sh`, `menu.sh`, `menu.qml`, `Tile.qml`, `Keyboard.qml` | car menu, strip on the left and keyboard |
 | `NowPlaying.qml`, `Weather.qml`, `Position.qml`, `panel.py` | panel on the right; `panel.py` listens on 127.0.0.1 only |
-| `radio.qml`, `StationLogo.qml` | radio stations |
+| `radio.qml`, `StationLogo.qml`, `stations.txt` | radio stations |
+| `FullPlayer.qml` | what plays, on the whole screen |
+| `Sound.qml`, `SoundButton.qml`, `eq/parec.c` | equalizer |
 | `9-app.sh` | starts an installed application in the car window |
 | `4-car.sh`, `bridge/` | connection to the radio |
 | `gl/*.c` | small stubs the applications need outside Lomiri |
