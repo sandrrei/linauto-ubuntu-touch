@@ -17,7 +17,8 @@ Rectangle {
     border.width: selected ? 6 : 0; border.color: "#e95420"
     Image {
         id: img
-        asynchronous: true; smooth: true; mipmap: true; cache: true
+        asynchronous: true; smooth: true; mipmap: t.big; cache: true
+        sourceSize.width: t.big ? 260 : 96      // some sites have logos of thousands of points
         fillMode: Image.PreserveAspectFit
         anchors { fill: parent; margins: t.big ? 10 : 5; bottomMargin: t.big ? 38 : 5 }
         visible: t.ready

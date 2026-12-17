@@ -2,7 +2,7 @@
 """Connects the menu on the car screen to the music that is playing. Runs inside menu.sh.
 Serves only this phone (127.0.0.1) and only those who know the key of this session.
   python3 panel.py file-for-the-address"""
-import ctypes, http.client, json, os, re, secrets, subprocess, sys, threading, time, unicodedata, urllib.request
+import ctypes, gzip, http.client, json, os, re, secrets, subprocess, sys, threading, time, unicodedata, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
@@ -130,6 +130,30 @@ def songs():
         if t: change(song={"url": u, "text": t, "cover": cover(t)})
 
 
+# ---- directory of the stations: only what the radio application uses, compressed on the way
+HOSTS = ["https://de1.api.radio-browser.info", "https://de2.api.radio-browser.info", "https://all.api.radio-browser.info"]
+asked = {}           # path: (time, answer)
+def directory(path, hosts, fresh):
+    if not fresh and path in asked and time.time() - asked[path][0] < 1800: return asked[path][1]
+    for h in hosts or HOSTS:
+        t0 = time.time()
+        try:
+            q = urllib.request.Request(h + "/json/" + path, headers={"User-Agent": "linauto-ubuntu-touch", "Accept-Encoding": "gzip"})
+            with urllib.request.urlopen(q, timeout=12) as r:
+                b = r.read(30000000); n = len(b)
+                if r.headers.get("Content-Encoding") == "gzip": b = gzip.decompress(b)
+            l = json.loads(b)
+            if not isinstance(l, list): continue
+        except Exception as e: print("directory:", h, str(e)[:120], flush=True); continue
+        if not path.startswith("countries"):
+            l = [{"stationuuid": x.get("stationuuid"), "name": x.get("name") or "", "url": x.get("url_resolved") or x.get("url") or "", "favicon": x.get("favicon") or "", "tags": (x.get("tags") or "")[:120],
+                  "countrycode": x.get("countrycode") or "", "clickcount": x.get("clickcount") or 0, "hls": x.get("hls"), "lastcheckok": x.get("lastcheckok")} for x in l]
+        print("directory: %s %d entries, %d KB, %d ms" % (path.split("?")[0], len(l), n // 1024, (time.time() - t0) * 1000), flush=True)
+        if len(asked) > 40: asked.clear()
+        asked[path] = (time.time(), l); return l
+    return None
+
+
 # ---- own stations and lists (stations.txt)
 def get(u):
     """Text of a list; a live stream given by mistake is not read."""
@@ -203,6 +227,7 @@ class H(BaseHTTPRequestHandler):
             x = json.loads(q["j"]); change(radio=dict(x, app="radio") if x else None)
         elif what == "probe":
             return self.reply(200, {"yes": probe([str(u) for u in json.loads(q["j"])][:12])})
+        elif what == "dir": return self.reply(200, directory(q["p"], json.loads(q.get("h", "[]")), "fresh" in q))
         elif what == "own": return self.reply(200, own())
         elif what == "eq": return self.reply(200, sound(json.loads(q["j"]) if "j" in q else None))
         elif what == "kb":

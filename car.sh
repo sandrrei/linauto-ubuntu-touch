@@ -26,6 +26,7 @@ if [ "$1" = test ]; then
   # opens the 1st application, home, the 3rd, back to the 1st from the strip
   export TAPS_APP="--at 8:tap:150,70 --at 22:tap:33,516 --at 26:tap:450,70 --at 38:tap:33,140 --at 44:tap:33,516 --at 50:bye"
   bash 4-car.sh check > run/test.txt 2>&1; grep -aE 'MISSING|Results' run/test.txt
+  grep -a '^FAILED: the car' run/test.txt && exit 1
   echo "--- menu"; grep -a '^menu:' run/car-linauto.log | sort | uniq -c
   echo "--- panel"; tail -3 run/panel.log | cut -c1-200; grep -a WEATHER run/car-linauto.log | sort | uniq -c | head -3
   [ -s menu-linauto.conf ] && grep -q '^at=[1-9]' menu-linauto.conf && echo "weather: received" || echo "weather: no data yet (needs a position and network)"

@@ -31,7 +31,7 @@ Window {
 
     Settings { id: store; fileName: "radios-linauto.conf"; property string favourites: ""; property string directory: ""
         property string known: ""; property int extras: 0
-        property string country: ""; property string countryName: ""; property double updated: 0 }
+        property string country: ""; property string countryName: ""; property string countries: ""; property double updated: 0 }
     readonly property string country: store.country
     property bool home: country === "PT"      // the first favourites above are Portuguese
     property bool picking: false   // choosing the country
@@ -59,24 +59,26 @@ Window {
     }
     function get(path, ready, i) { // asks the directory, the next server if one fails
         i = i || 0; if (i >= hosts.length) { ready(null); return }
-        var x = new XMLHttpRequest(), done = false
+        var x = new XMLHttpRequest(), done = false, via = link && i === 0      // panel.py asks: shorter answers, kept for a while
         x.onreadystatechange = function () {
             if (x.readyState !== XMLHttpRequest.DONE || done) return
             done = true
-            var l = null; try { l = JSON.parse(x.responseText) } catch (e) { console.log("RADIO", hosts[i], "status", x.status) }
+            var l = null; if (via && x.status === 200) { try { ready(JSON.parse(x.responseText)) } catch (e) { console.log("RADIO", e); ready(null) } return }
+            try { l = JSON.parse(x.responseText) } catch (e) { console.log("RADIO", hosts[i], "status", x.status) }
             if (Array.isArray(l)) ready(l); else get(path, ready, i + 1)
         }
-        x.open("GET", hosts[i] + "/json/" + path); x.send()
+        x.open("GET", via ? link + "/dir?p=" + encodeURIComponent(path) + (forced ? "&fresh=1" : "") + (hosts.length > 3 ? "&h=" + encodeURIComponent(JSON.stringify(hosts.slice(0, 1))) : "") : hosts[i] + "/json/" + path); x.send()
     }
+    property bool forced: false    // the Update button: nothing from memory
     function load() {
         if (!country) return
-        var c = country; updating = true; told = ""
-        get("stations/bycountrycodeexact/" + c + "?hidebroken=" + (home ? "false" : "true") + "&order=clickcount&reverse=true&limit=1500", function (l) {
+        var c = country, t0 = Date.now(); updating = true; told = ""
+        get("stations/bycountrycodeexact/" + c + "?hidebroken=" + (home ? "false" : "true") + "&order=clickcount&reverse=true&limit=" + (home ? 1500 : 500), function (l) {
             if (c !== country) return
             updating = false
             if (!l) { if (!all.length && !favs.length) note = "No internet. Trying again soon."
                 told = "No answer from the directory"; console.log("RADIO no directory"); again.restart(); return }
-            again.stop(); group(l); store.updated = Date.now(); told = "Updated now"
+            var t1 = Date.now(); again.stop(); group(l); console.log("RADIO list", c, l.length, "answer", t1 - t0, "ms, sorting", Date.now() - t1, "ms"); store.updated = Date.now(); told = "Updated now"
         })
         loadMine()
     }
@@ -105,11 +107,13 @@ Window {
     function nice(n) { return n.replace(/^The /, "").replace("United Kingdom Of Great Britain And Northern Ireland", "United Kingdom").replace("Bolivarian Republic Of ", "").replace(/ Of /g, " of ").replace(/ And /g, " and ") }
     function askCountry() {              // list of countries
         picking = true; choosing = true; field.text = ""; note = ""
+        if (!countries.length && store.countries) try { countries = JSON.parse(store.countries) } catch (e) {}
         if (countries.length) return
         get("countries?hidebroken=true", function (l) {
             if (!l) { note = "No internet"; return }
             countries = l.filter(function (c) { return /^[A-Z]{2}$/.test(c.iso_3166_1) && c.stationcount > 0 })
                 .map(function (c) { return { code: c.iso_3166_1, name: nice(c.name), n: c.stationcount } }).sort(function (a, b) { return a.name < b.name ? -1 : 1 })
+            store.countries = JSON.stringify(countries)
         })
     }
     function choose(c) {
@@ -128,7 +132,7 @@ Window {
             var name = s.name.replace(/\s+/g, " ").trim(), u = s.url_resolved || s.url
             if (!name || !u) return
             var cc = s.countrycode || "", k = plain(name) + (cc === "PT" ? "" : "@" + cc), g = by[k]      // Portugal without code: keys of older favourites
-            if (!g) { g = by[k] = { key: k, name: name, urls: [], logo: "", clicks: 0, tags: "", off: true, ids: [], cc: cc, land: cc === country ? "" : cc }; r.push(g) }
+            if (!g) { g = by[k] = { key: k, name: name, urls: [], logo: "", clicks: 0, tags: "", off: true, text: words(name).join(" "), ids: [], cc: cc, land: cc === country ? "" : cc }; r.push(g) }
             if (s.stationuuid && g.ids.length < 5) g.ids.push(s.stationuuid)
             if (g.urls.indexOf(u) < 0 && g.urls.length < 5) g.urls.push(u)
             if (!g.logo && /^https?:/.test(s.favicon || "")) g.logo = s.favicon
@@ -192,20 +196,21 @@ Window {
         var ws = words(q)
         function has(t) { return ws.every(function (x) { return t.indexOf(x) >= 0 }) }
         var n = [], g = []
-        all.concat(mine).forEach(function (s) { var name = words(s.name).join(" "); if (has(name)) n.push(s); else if (has(name + " " + (s.tags || ""))) g.push(s) })
+        all.concat(mine).forEach(function (s) { var name = s.text || words(s.name).join(" "); if (has(name)) n.push(s); else if (has(name + " " + (s.tags || ""))) g.push(s) })
         return n.concat(g)
     }
     onQueryChanged: { letter = ""; chip = 0; far.restart() }
     onChipChanged: if (chip) far.restart()
     readonly property string wanted: query.trim() || chips[chip][1]
-    Timer { id: far; interval: w.chip ? 50 : 900; onTriggered: {      // the rest of the world, by name and by genre
+    Timer { id: far; interval: w.chip ? 50 : 600; onTriggered: {      // the rest of the world, by name and by genre
         var q = w.wanted; if (w.picking || q.length < (w.chip ? 2 : 3)) { w.abroad = []; w.abroadFor = ""; return }
         if (q === w.abroadFor) return
         w.abroad = []; w.abroadFor = q
-        var got = [], left = w.chip ? 1 : 2
+        var got = [], left = w.chip ? 1 : 2, have = {}        // a large country has more than its list shows
+        w.all.forEach(function (s) { (s.ids || []).forEach(function (i) { have[i] = true }) })
         function take(l) {
             if (q !== w.wanted) return
-            if (l) got = got.concat(l.filter(function (s) { return s.countrycode !== w.country && !got.some(function (g) { return g.stationuuid === s.stationuuid }) }))
+            if (l) got = got.concat(l.filter(function (s) { return !have[s.stationuuid] && !got.some(function (g) { return g.stationuuid === s.stationuuid }) }))
             else w.abroadFor = ""
             left--; if (!left) w.abroad = w.merge(got, {})
         }
@@ -445,7 +450,7 @@ Window {
                 visible: w.choosing && !w.picking && !(w.current && ui.width < 900); width: 76; height: 76; radius: 16; color: upd.pressed ? "#e95420" : "#2c343d"
                 Canvas { anchors.centerIn: parent; width: 44; height: 44; opacity: w.updating ? 0.4 : 1
                     onPaint: { var c = getContext("2d"); c.strokeStyle = "white"; c.fillStyle = "white"; c.lineWidth = 5; c.beginPath(); c.arc(22, 22, 15, -0.5, 4.6); c.stroke(); c.beginPath(); c.moveTo(21, 0); c.lineTo(34, 8); c.lineTo(21, 16); c.closePath(); c.fill() } }
-                MouseArea { id: upd; anchors.fill: parent; enabled: !w.updating; onClicked: w.load() }
+                MouseArea { id: upd; anchors.fill: parent; enabled: !w.updating; onClicked: { w.forced = true; w.load(); w.forced = false } }
             }
             Rectangle {
                 width: ui.width < 800 ? 122 : 150; height: 76; radius: 16; color: pick.pressed ? "#e95420" : w.choosing ? "#2e7d4f" : "#2c343d"

@@ -52,6 +52,7 @@ need "PulseAudio (pactl, parec, paplay)" 'command -v parec && command -v paplay 
 need "nmcli" 'command -v nmcli'
 need "wlan0" 'test -e /sys/class/net/wlan0'
 need "BlueZ" 'command -v bluetoothctl'
+if ss -ltn | grep -q '127.0.0.1:5288 '; then echo "  MISSING  the car application is still open: close it first"; echo "FAILED: the car application is still open"; exit 1; fi
 if pgrep -f 'felix-aa-wireless|aa-wireless' >/dev/null; then echo "  MISSING  another aa-wireless bridge is running"; bad=1; fi
 echo "  cores online: $(cat /sys/devices/system/cpu/online)"
 
