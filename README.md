@@ -32,7 +32,7 @@ subject.
 Known problems:
 
 - The radio drops the connection after some minutes (longest session: 5 min 25 s). Cause unknown.
-- The picture for the car is encoded by the phone's video chip when it has a Samsung MFC (Pixel Fold; patch 0013), else by the CPU. The applications are still drawn by the CPU: about 15 pictures/s. A touch takes about 15 to 70 ms to show on the screen (Pixel Fold, with the chip).
+- The picture for the car is encoded by the phone's video chip when it has a Samsung MFC (Pixel Fold; patch 0013), else by the CPU. The applications draw with the phone's GPU (`gpu/hybris-shm.cpp`, a Qt Wayland plugin: off-screen drawing through libhybris, each picture read back into shared memory); `GPU=0` goes back to Mesa on the CPU. A touch takes about 15 to 70 ms to show on the screen (Pixel Fold, with the chip).
 - An application that is already open on the phone cannot be moved to the car. Close it and start it from the car menu.
 
 ## How it works
@@ -61,7 +61,8 @@ On a PC with Ubuntu 24.04 or newer:
     sudo dpkg --add-architecture arm64
     # on an amd64 PC the arm64 packages come from http://ports.ubuntu.com/ubuntu-ports
     sudo apt install git build-essential crossbuild-essential-arm64 pkg-config \
-        libssl-dev:arm64 libpixman-1-dev:arm64 libgbm-dev:arm64 libxkbcommon-dev:arm64
+        libssl-dev:arm64 libpixman-1-dev:arm64 libgbm-dev:arm64 libxkbcommon-dev:arm64 \
+        qtbase5-private-dev:arm64 qtwayland5-private-dev:arm64 qtbase5-dev-tools
 
 Rust 1.85 or newer with the arm64 target (`rustup target add aarch64-unknown-linux-gnu`). Then:
 

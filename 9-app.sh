@@ -25,6 +25,15 @@ X=$(command -v "${E%% *}") && { echo "program: $(ls -lL "$X" | cut -c1-40) $(rea
 A=aarch64-linux-gnu
 PAD=$(ls /usr/lib/$A/libtls-padding.so /usr/lib/$A/libhybris/libtls-padding.so 2>/dev/null | head -1)
 echo "padding for Android libraries: ${PAD:-not found}"
+# GPU: applications draw with the phone's GPU (qt/plugins/.../libhybris-shm.so) unless
+# GPU=0; without the plugin, or with GPU=0, Mesa draws with the CPU as before.
+G=$D/qt/plugins/wayland-graphics-integration-client/libhybris-shm.so
+if [ "${GPU:-1}" != 0 ] && [ -f "$G" ]; then
+  GL="export QT_WAYLAND_CLIENT_BUFFER_INTEGRATION=hybris-shm"; LIBS=$P/lib/$A:$P/lib:$D/qt/lib:$D/extra; echo "drawing: GPU (hybris-shm)"
+else
+  GL="export QT_WAYLAND_CLIENT_BUFFER_INTEGRATION=wayland-egl LIBGL_ALWAYS_SOFTWARE=1 LIBGL_DRIVERS_PATH=$D/gl/dri LP_NUM_THREADS=4
+export __EGL_VENDOR_LIBRARY_FILENAMES=$D/gl/egl/mesa.json MESA_SHADER_CACHE_DIR=$D/run/shaders"; LIBS=$D/gl/lib:$P/lib/$A:$P/lib:$D/qt/lib:$D/extra:$D/extra-gl; echo "drawing: CPU (Mesa)"
+fi
 WEB=; case "$E" in *webapp-container*|*morph*) WEB="export QTWEBENGINE_CHROMIUM_FLAGS=--disable-gpu";; esac
 LINK=; [ "$1" = radio ] && LINK='# without the menu (test at home) the radio application needs its own panel.py
 if [ -z "$PANEL" ]; then rm -f run/panel-radio.url; env -u LD_PRELOAD -u LD_LIBRARY_PATH python3 panel.py run/panel-radio.url > run/panel-radio.log 2>&1 &
@@ -35,9 +44,8 @@ cd "$P"
 $LINK
 unset QT_QUICK_BACKEND DISPLAY QML_NO_TOUCH_COMPRESSION
 export QT_QPA_PLATFORM=wayland QT_QPA_PLATFORMTHEME= QT_WAYLAND_DISABLE_WINDOWDECORATION=1
-export QT_WAYLAND_CLIENT_BUFFER_INTEGRATION=wayland-egl QT_PLUGIN_PATH=$D/qt/plugins
-export LIBGL_ALWAYS_SOFTWARE=1 LIBGL_DRIVERS_PATH=$D/gl/dri LP_NUM_THREADS=4
-export __EGL_VENDOR_LIBRARY_FILENAMES=$D/gl/egl/mesa.json MESA_SHADER_CACHE_DIR=$D/run/shaders
+export QT_PLUGIN_PATH=$D/qt/plugins
+$GL
 # like lomiri-app-launch: tells the application where its files are
 export APP_DIR=$P XDG_DATA_DIRS=$P/share:$P:\${XDG_DATA_DIRS:-/usr/local/share:/usr/share}
 export QT_LOGGING_TO_CONSOLE=1
@@ -53,7 +61,7 @@ $WEB
 export GLIBC_TUNABLES=glibc.rtld.optional_static_tls=16384
 # the phone's usual bus, for media-hub and the other services
 [ -S /run/user/$(id -u)/bus ] && export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus
-export LD_LIBRARY_PATH=$D/gl/lib:$P/lib/$A:$P/lib:$D/qt/lib:$D/extra:$D/extra-gl
+export LD_LIBRARY_PATH=$LIBS
 export PATH=$P/lib/$A/bin:$P:\$PATH:/usr/lib/$A/qt5/bin QML2_IMPORT_PATH=$P/lib/$A:\$QML2_IMPORT_PATH
 exec $E
 S

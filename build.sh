@@ -22,6 +22,13 @@ export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$D/build/target}
 mkdir -p bin
 for p in session compositor hu-sim; do aarch64-linux-gnu-strip -o bin/linauto-$p "$CARGO_TARGET_DIR/$T/release/linauto-$p"; done
 $CC -O2 -o eq/parec eq/parec.c -lm
+# drawing with the phone's GPU (Qt 5.15 private headers of the arm64 packages)
+Q=/usr/include/aarch64-linux-gnu/qt5 V=$(ls /usr/include/aarch64-linux-gnu/qt5/QtCore | grep -m1 '^5\.')
+INC="-I$Q -I$Q/QtCore -I$Q/QtGui -I$Q/QtGui/$V -I$Q/QtGui/$V/QtGui -I$Q/QtCore/$V -I$Q/QtCore/$V/QtCore -I$Q/QtWaylandClient -I$Q/QtWaylandClient/$V -I$Q/QtWaylandClient/$V/QtWaylandClient -I$Q/QtXkbCommonSupport/$V -I$Q/QtXkbCommonSupport/$V/QtXkbCommonSupport"
+mkdir -p qt/plugins/wayland-graphics-integration-client
+/usr/lib/qt5/bin/moc $INC -o gpu/hybris-shm.moc gpu/hybris-shm.cpp
+aarch64-linux-gnu-g++ -std=c++17 -O2 -fPIC -shared -o qt/plugins/wayland-graphics-integration-client/libhybris-shm.so gpu/hybris-shm.cpp \
+  -Igpu $INC -lQt5WaylandClient -lQt5Gui -lQt5Core -ldl
 $CC -shared -fPIC -O2 -o gl/libenvfix.so gl/env-fix.c
 $CC -shared -fPIC -O2 -o gl/libnohybrisvideo.so gl/no-hybris-video.c
 $CC -shared -fPIC -O2 -o gl/libnoscreensaver.so gl/screensaver-stub.c
