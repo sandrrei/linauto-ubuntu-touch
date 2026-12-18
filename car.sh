@@ -36,18 +36,20 @@ if [ "$1" = test ]; then
   else echo "INCOMPLETE: do not go to the car, send all of this"; fi
   exit
 fi
-python3 - <<'P' &
-# keeps the screen on while this runs
-import dbus, os, time
-b = dbus.SystemBus(); owner = os.getppid()
-b.get_object("com.canonical.Unity.Screen", "/com/canonical/Unity/Screen").keepDisplayOn(dbus_interface="com.canonical.Unity.Screen")
-while os.getppid() == owner: time.sleep(2)
-P
-K=$!
 WAS=$(systemctl is-active felix-aa-wireless)
 trap : INT
 sudo systemctl stop felix-aa-wireless
+# The screen may go off, the phone must not go to sleep: it would cut the connection.
+# Let go when this script ends, however it ends. KEEP_SCREEN=1: screen on as well.
+sudo sh -c 'trap "" INT HUP; echo linauto-car > /sys/power/wake_lock
+  while kill -0 "$1" 2>/dev/null; do sleep 2; done; echo linauto-car > /sys/power/wake_unlock' sh $$ &
+if [ "$KEEP_SCREEN" = 1 ]; then
+  python3 -c '
+import dbus, os, time
+b = dbus.SystemBus(); owner = os.getppid()
+b.get_object("com.canonical.Unity.Screen", "/com/canonical/Unity/Screen").keepDisplayOn(dbus_interface="com.canonical.Unity.Screen")
+while os.getppid() == owner: time.sleep(2)' &
+fi
 bash 4-car.sh
-kill $K 2>/dev/null
 [ "$WAS" = active ] && sudo systemctl start felix-aa-wireless
 echo "Android Auto bridge: $(systemctl is-active felix-aa-wireless)"

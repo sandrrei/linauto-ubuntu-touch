@@ -32,7 +32,7 @@ subject.
 Known problems:
 
 - The radio drops the connection after some minutes (longest session: 5 min 25 s). Cause unknown.
-- Everything is drawn and encoded by the CPU: 15 to 20 pictures/s. A touch takes about 50 to 90 ms to show on the screen.
+- The picture for the car is encoded by the phone's video chip when it has a Samsung MFC (Pixel Fold; patch 0013), else by the CPU. The applications are still drawn by the CPU: about 15 pictures/s. A touch takes about 15 to 70 ms to show on the screen (Pixel Fold, with the chip).
 - An application that is already open on the phone cannot be moved to the car. Close it and start it from the car menu.
 
 ## How it works

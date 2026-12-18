@@ -19,6 +19,17 @@ exec $QML $D/car.qml
 S
 # APP: another program instead of the test screen (see 9-app.sh)
 SCREEN=${APP:-$D/run/screen.sh}
+# video: the phone's own encoder chip if it has one we know (Samsung MFC:
+# Pixel Fold, other Tensor and Exynos phones), else the CPU. ENCODER=software
+# or ENCODER=v4l2:/dev/videoN chooses by hand.
+ENC=${ENCODER:-}
+if [ -z "$ENC" ]; then
+  ENC=software
+  for n in /sys/class/video4linux/video*/name; do
+    [ "$(cat "$n" 2>/dev/null)" = s5p-mfc-enc ] && { d=${n%/name}; ENC=v4l2:/dev/${d##*/}; break; }
+  done
+fi
+echo "  video encoder: $ENC"
 cat > run/car.toml <<S
 device_name = "Ubuntu Touch"
 [identity]
@@ -33,11 +44,11 @@ microphone=false
 [bluetooth]
 enabled=false
 [video]
-encoder="software"
+encoder="$ENC"
 source="compositor"
 max_width=1280
 max_height=720
-max_fps=20
+max_fps=${FPS:-30}
 compositor=["$D/bin/linauto-compositor","--renderer","pixman","--shell","/bin/bash $SCREEN"]
 [capture]
 enabled=true
@@ -125,7 +136,7 @@ MAC=$(bluetoothctl devices Connected 2>/dev/null | awk '{print $2}' | while read
 sudo -v || { pack; exit 1; }
 rm -f run/bridge.pid
 trap 'echo; echo "Ending..."' INT
-echo "Connecting to the radio. Keep the phone screen on. Ctrl+C ends."
+echo "Connecting to the radio. Ctrl+C ends."
 sudo sh -c 'echo $$ > "$1/run/bridge.pid"; exec python3 "$1/bridge/felix-aa-wireless" --no-start-server --waydroid 127.0.0.1:5288' sh "$D" 2>&1 | tee run/car-bridge.log
 sleep 1
 P=$(cat run/bridge.pid 2>/dev/null); [ -n "$P" ] && [ -d "/proc/$P" ] && sudo kill -TERM "$P" && sleep 5
