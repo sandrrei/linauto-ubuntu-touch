@@ -2,6 +2,7 @@
 # Names: bash 9-app.sh list. Applications that are not installed are left out.
 # Option "wide": a touch in the application hides the panel on the right.
 music|Music|#e0245e
+phone|Phone|#2e8b57
 radio|Radio|#e95420
 calculator|Calculator|#3b7dd8
 clock|Clock|#5e2750

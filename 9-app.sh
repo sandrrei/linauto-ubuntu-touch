@@ -14,6 +14,8 @@ if [ -z "$1" ] || [ "$1" = list ]; then
   desktops | while read -r f; do n=$(sed -n 's/^Name=//p' "$f" | head -1); echo "$(basename "$f" .desktop)   [$n]"; done | sort; exit; fi
 if [ "$1" = radio ]; then   # our own radio application, without .desktop
   F=radio-linauto.desktop; E="qmlscene \${PANEL:+panel=\$PANEL} $D/radio.qml"; P=$D; printf "icon: %s\n" "$D/radio.svg"
+elif [ "$1" = phone ]; then   # our own phone screen
+  F=phone-linauto.desktop; E="qmlscene \${PANEL:+panel=\$PANEL} $D/phone.qml"; P=$D; printf "icon: %s\n" "$D/phone.svg"
 else
 F=$(desktops | while read -r f; do basename "$f" .desktop | grep -qi -- "$1" && echo "$f" && break; done)
 [ -n "$F" ] || { echo "no application with \"$1\". See: bash 9-app.sh list"; exit 1; }
@@ -35,7 +37,7 @@ else
 export __EGL_VENDOR_LIBRARY_FILENAMES=$D/gl/egl/mesa.json MESA_SHADER_CACHE_DIR=$D/run/shaders"; LIBS=$D/gl/lib:$P/lib/$A:$P/lib:$D/qt/lib:$D/extra:$D/extra-gl; echo "drawing: CPU (Mesa)"
 fi
 WEB=; case "$E" in *webapp-container*|*morph*) WEB="export QTWEBENGINE_CHROMIUM_FLAGS=--disable-gpu";; esac
-LINK=; [ "$1" = radio ] && LINK='# without the menu (test at home) the radio application needs its own panel.py
+LINK=; [ "$1" = radio ] || [ "$1" = phone ] && LINK='# without the menu (test at home) the radio application needs its own panel.py
 if [ -z "$PANEL" ]; then rm -f run/panel-radio.url; env -u LD_PRELOAD -u LD_LIBRARY_PATH python3 panel.py run/panel-radio.url > run/panel-radio.log 2>&1 &
   for i in 1 2 3 4 5 6 7 8 9 10; do [ -s run/panel-radio.url ] && break; sleep 0.2; done; export PANEL=$(cat run/panel-radio.url); fi'
 cat > "$OUT" <<S
@@ -65,7 +67,7 @@ export LD_LIBRARY_PATH=$LIBS
 export PATH=$P/lib/$A/bin:$P:\$PATH:/usr/lib/$A/qt5/bin QML2_IMPORT_PATH=$P/lib/$A:\$QML2_IMPORT_PATH
 exec $E
 S
-if [ -n "$GEN" ] && [ "$1" = radio ]; then [ -e run/gl-ok ] && exit
+if [ -n "$GEN" ] && { [ "$1" = radio ] || [ "$1" = phone ]; }; then [ -e run/gl-ok ] && exit
 elif [ -n "$GEN" ]; then   # icon for the menu
   I=$(sed -n 's/^Icon=//p' "$F" | head -1); for i in "$I" "$P/$I"; do [[ $i = /* ]] && [ -f "$i" ] && echo "icon: $i" && break; done
   [ -e run/gl-ok ] && exit

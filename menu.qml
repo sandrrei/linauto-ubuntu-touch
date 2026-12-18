@@ -25,6 +25,30 @@ Window {
         if (inApp) { starting = ""; inApp = false; keys = false; tucked = false; console.log("MENU keyboard 0"); console.log("MENU home") }
         tuning = true
     }
+    property var call: null        // a phone call (panel.py)
+    property int before: -1        // application open when the call came
+    property var names: ({})       // last 9 digits of a number: name
+    onCallChanged: {
+        if (call && !callShown) {
+            before = inApp ? open[0] : -1
+            if (inApp) { starting = ""; inApp = false; keys = false; tucked = false; console.log("MENU keyboard 0"); console.log("MENU home") }
+            callShown = true
+        } else if (!call && callShown) {
+            callShown = false
+            if (before >= 0) go(before)
+        }
+    }
+    property bool callShown: false
+    function nameOf(n) { var d = (n || "").replace(/[^0-9]/g, "").slice(-9); return d.length >= 6 ? names[d] || "" : "" }
+    Loader {
+        id: book; source: "ContactsSource.qml"
+        onStatusChanged: if (status === Loader.Error) console.log("MENU no contacts")
+    }
+    Connections { target: book.item; ignoreUnknownSignals: true; function onContactsChanged() { fillNames.restart() } }
+    Timer { id: fillNames; interval: 800; onTriggered: {
+        var m = {}, l = book.item.list()
+        l.forEach(function (p) { p.numbers.forEach(function (n) { var d = n.replace(/[^0-9]/g, "").slice(-9); if (d.length >= 6) m[d] = p.name }) })
+        w.names = m } }
     property int touch: -1
     property var stations: []
     readonly property int panelWidth: panel && !keys ? Math.round(300 * Size.bars) : 0
@@ -45,6 +69,7 @@ Window {
         x.onreadystatechange = function () {
             if (x.readyState !== XMLHttpRequest.DONE) return
             var s; try { s = JSON.parse(x.responseText) } catch (e) { again.v = 0; again.restart(); return }
+            w.call = s.call || null
             w.playing = s.now; if (!s.now) w.full = false
             if (s.stations && JSON.stringify(s.stations) !== again.list) { again.list = JSON.stringify(s.stations); w.stations = s.stations }
             if (w.touch >= 0 && s.touch !== w.touch && w.inApp && !w.keys && Data.apps[w.open[0]].wide) w.tucked = true
@@ -148,6 +173,14 @@ Window {
             stations: w.stations
             onStation: w.playStation(key)
         }
+    }
+    CallScreen {
+        z: 10
+        visible: w.callShown && w.call !== null
+        x: w.railWidth; width: parent.width - x; height: parent.height
+        c: w.call; who: w.nameOf(w.call ? w.call.number : "")
+        onAnswer: w.tell("answer")
+        onHangup: w.tell("hangup")
     }
     FullPlayer {
         visible: w.full && w.playing !== null && !w.inApp

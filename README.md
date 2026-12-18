@@ -26,6 +26,7 @@ subject.
 | Radio: ZLink5 on an AC8227L Android radio, wireless | works, 1280x720 (1024x552 visible) |
 | Applications in landscape: Music, Calculator, Clock, Pure Maps | work; Pure Maps said "Position unknown" when navigation started |
 | Menu, on-screen keyboard, side panel (weather, music), radio stations | work |
+| Phone: recent calls, contacts, keypad, calls out and in on the car screen (oFono; sound through the car's Bluetooth hands-free) | works on the Pixel Fold; a second, waiting call not tried |
 | Other radios and cars, USB | not tested |
 | Microphone, navigation voice, calls, messages, video | not implemented |
 
@@ -138,6 +139,7 @@ and the sound passes as before.
 | `car.sh`, `menu.sh`, `menu.qml`, `Tile.qml`, `Keyboard.qml` | car menu, strip on the left and keyboard |
 | `NowPlaying.qml`, `Weather.qml`, `Position.qml`, `panel.py` | panel on the right; `panel.py` listens on 127.0.0.1 only |
 | `radio.qml`, `StationLogo.qml`, `stations.txt` | radio stations |
+| `phone.qml`, `ContactsSource.qml`, `CallScreen.qml`, `phone.svg` | phone |
 | `FullPlayer.qml` | what plays, on the whole screen |
 | `Sound.qml`, `SoundButton.qml`, `eq/parec.c` | equalizer |
 | `9-app.sh` | starts an installed application in the car window |

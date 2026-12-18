@@ -2,13 +2,13 @@
 """Connects the menu on the car screen to the music that is playing. Runs inside menu.sh.
 Serves only this phone (127.0.0.1) and only those who know the key of this session.
   python3 panel.py file-for-the-address"""
-import ctypes, gzip, http.client, json, os, re, secrets, subprocess, sys, threading, time, unicodedata, urllib.request
+import calendar, ctypes, gzip, http.client, json, os, re, secrets, subprocess, sys, threading, time, unicodedata, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 KEY = secrets.token_urlsafe(16)
 cv = threading.Condition()
-state = {"v": 1, "kb": 0, "touch": 0, "radio": None, "player": None, "stations": None, "song": None}
+state = {"v": 1, "kb": 0, "touch": 0, "radio": None, "player": None, "stations": None, "song": None, "call": None}
 cmds = []            # orders for the radio application: (time, order)
 served = 0           # how many of them it has
 polls = [0, 0.0]     # radio application: requests waiting, time of the last one
@@ -212,6 +212,101 @@ def sound(new=None):
     return x
 
 
+# ---- phone: recent calls (history-service) and calls through oFono
+def recent_calls(limit=40):
+    import sqlite3
+    f = os.path.expanduser("~/.local/share/history-service/history.sqlite")
+    try:
+        c = sqlite3.connect("file:%s?mode=ro" % f, uri=True, timeout=2)
+        cols = [r[1] for r in c.execute("pragma table_info(voice_events)")]
+        who = next((x for x in ("remoteParticipant", "participantId", "threadId") if x in cols), None)
+        if not who: return {"error": "no call history"}
+        rows = c.execute("select %s, timestamp, senderId, %s from voice_events order by timestamp desc limit ?" % (who, "missed" if "missed" in cols else "0"), (limit,)).fetchall()
+    except Exception as e:
+        return {"error": "call history: %s" % str(e)[:80]}
+    out = []
+    for number, ts, sender, missed in rows:
+        try: t = calendar.timegm(time.strptime(str(ts)[:19], "%Y-%m-%dT%H:%M:%S")) if "T" in str(ts) else float(ts)   # UTC
+        except Exception: t = 0
+        out.append({"number": number or "", "time": t, "kind": "missed" if missed else ("out" if sender == "self" else "in")})
+    return {"calls": out}
+
+
+def ofono(path, iface):
+    import dbus
+    return dbus.Interface(dbus.SystemBus().get_object("org.ofono", path), iface)
+
+
+def modems():
+    """Modems that can call now: SIM in and network registered. {path, name, ims}"""
+    out = []
+    for path, p in ofono("/", "org.ofono.Manager").GetModems():
+        ifs = [str(i) for i in p.get("Interfaces", [])]
+        if not p.get("Online") or "org.ofono.VoiceCallManager" not in ifs: continue
+        try:
+            if not ofono(path, "org.ofono.SimManager").GetProperties().get("Present"): continue
+            n = ofono(path, "org.ofono.NetworkRegistration").GetProperties()
+            if n.get("Status") not in ("registered", "roaming"): continue
+        except Exception: continue
+        out.append({"path": str(path), "name": str(n.get("Name") or path), "ims": "org.ofono.IpMultimediaSystem" in ifs})
+    return out
+
+
+def default_sim():
+    for schema in ("com.lomiri.phone", "com.ubuntu.phone"):
+        try:
+            v = subprocess.run(["gsettings", "get", schema, "default-sim-for-calls"], capture_output=True, text=True, timeout=3).stdout.strip().strip("'")
+            if v: return v
+        except Exception: pass
+    return ""
+
+
+def call(number, modem=""):
+    if not re.fullmatch(r"\+?[0-9*#]{3,20}", number): return {"ok": False, "error": "not a number"}
+    try:
+        ms = modems()
+        if not ms: return {"ok": False, "error": "no mobile network"}
+        pick = [m for m in ms if m["path"] == modem] or (ms if len(ms) == 1 else [])
+        if not pick:                    # SIM and eSIM both on: the screen asks, the default for calls first
+            d = default_sim()
+            return {"ok": False, "choose": sorted(({**m, "default": m["path"] == d} for m in ms), key=lambda m: not m["default"])}
+        ofono(pick[0]["path"], "org.ofono.VoiceCallManager").Dial(number, "default")
+        print(time.strftime("%T"), "phone: call started on", pick[0]["path"], flush=True)
+        return {"ok": True}
+    except Exception as e:
+        return {"ok": False, "error": str(e).split(":")[-1].strip()[:80]}
+
+
+def calls():
+    """Follows the phone's calls (once a second) for the call screen in the car."""
+    seen = None
+    while True:
+        time.sleep(1)
+        c = None
+        try:
+            for path, p in ofono("/", "org.ofono.Manager").GetModems():
+                if "org.ofono.VoiceCallManager" not in [str(i) for i in p.get("Interfaces", [])]: continue
+                for cp, cpr in ofono(path, "org.ofono.VoiceCallManager").GetCalls():
+                    x = {"path": str(cp), "number": str(cpr.get("LineIdentification", "")), "state": str(cpr.get("State", ""))}
+                    if not c or x["state"] in ("incoming", "active"): c = x
+        except Exception as e:
+            if seen != "error": print("phone: oFono:", str(e)[:120], flush=True); seen = "error"
+            continue
+        if c != state["call"]:
+            change(call=c); print(time.strftime("%T"), "phone:", c["state"] if c else "no call", flush=True)
+        seen = None
+
+
+def call_do(what):
+    c = state["call"]
+    if not c: return {"ok": False}
+    try:
+        ofono(c["path"], "org.ofono.VoiceCall").Answer() if what == "answer" else ofono(c["path"], "org.ofono.VoiceCall").Hangup()
+        return {"ok": True}
+    except Exception as e:
+        return {"ok": False, "error": str(e).split(":")[-1].strip()[:80]}
+
+
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, *a): pass
@@ -222,13 +317,16 @@ class H(BaseHTTPRequestHandler):
         if what == "state":            # waits until there is news
             with cv:
                 cv.wait_for(lambda: state["v"] != v, 20)
-                return self.reply(200, {"v": state["v"], "kb": state["kb"], "touch": state["touch"], "now": now(), "stations": state["stations"]})
+                return self.reply(200, {"v": state["v"], "kb": state["kb"], "touch": state["touch"], "now": now(), "stations": state["stations"], "call": state["call"]})
         if what == "radio":            # the radio application tells what plays
             x = json.loads(q["j"]); change(radio=dict(x, app="radio") if x else None)
         elif what == "probe":
             return self.reply(200, {"yes": probe([str(u) for u in json.loads(q["j"])][:12])})
         elif what == "dir": return self.reply(200, directory(q["p"], json.loads(q.get("h", "[]")), "fresh" in q))
         elif what == "own": return self.reply(200, own())
+        elif what == "calls": return self.reply(200, recent_calls())
+        elif what == "call": return self.reply(200, call(q.get("n", ""), q.get("m", "")))
+        elif what in ("answer", "hangup"): return self.reply(200, call_do(what))
         elif what == "eq": return self.reply(200, sound(json.loads(q["j"]) if "j" in q else None))
         elif what == "kb":
             change(kb=state["kb"] + 1)
@@ -323,5 +421,6 @@ f = sys.argv[1]; fd = os.open(f + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
 os.write(fd, ("http://127.0.0.1:%d/%s" % (s.server_port, KEY)).encode()); os.close(fd); os.replace(f + ".new", f)
 threading.Thread(target=watch, daemon=True).start()
 threading.Thread(target=songs, daemon=True).start()
+threading.Thread(target=calls, daemon=True).start()
 if len(sys.argv) > 2: threading.Thread(target=touches, daemon=True).start()
 s.serve_forever()
