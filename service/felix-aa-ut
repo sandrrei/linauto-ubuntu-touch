@@ -1,0 +1,19 @@
+#!/bin/bash
+# root (felix-aa-ut.service): the Bluetooth/Wi-Fi bridge from the car radio to our
+# Ubuntu Touch application (linauto-car user service, 127.0.0.1:5288). One car
+# session, then it ends and systemd starts it again. While a car is connected
+# the phone is kept awake (screen may be off), so the connection is not cut.
+APP=${LINAUTO_DIR:-/home/phablet/linauto-ut}
+awake() {
+  local on=
+  while sleep 5; do
+    if ss -Htn state established '( sport = :5288 )' | grep -q .; then
+      [ -n "$on" ] || { echo linauto-car > /sys/power/wake_lock; on=1; echo "car connected: phone kept awake"; }
+    elif [ -n "$on" ]; then
+      echo linauto-car > /sys/power/wake_unlock; on=; echo "car gone: the phone may sleep"
+    fi
+  done
+}
+awake & W=$!
+trap 'kill $W 2>/dev/null; echo linauto-car > /sys/power/wake_unlock 2>/dev/null' EXIT
+python3 "$APP/bridge/felix-aa-wireless" --no-start-server --waydroid 127.0.0.1:5288

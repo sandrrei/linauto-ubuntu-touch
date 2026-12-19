@@ -2,6 +2,8 @@
 # linauto on the car radio, wireless (Bluetooth + Wi-Fi), without Waydroid or USB.
 #   bash 4-car.sh check   at home: checks everything with the simulated radio (no sudo)
 #   bash 4-car.sh         in the PARKED car: Ctrl+C ends
+#   bash 4-car.sh serve   waits for the car all the time (linauto-car user service;
+#                         the bridge is the felix-aa-ut system service)
 cd "$(dirname "$0")" || exit 1
 D=$PWD; mkdir -p run extra; chmod +x bin/*; MODE=${1:-car}
 EX=/usr/lib/aarch64-linux-gnu
@@ -64,7 +66,7 @@ need "nmcli" 'command -v nmcli'
 need "wlan0" 'test -e /sys/class/net/wlan0'
 need "BlueZ" 'command -v bluetoothctl'
 if ss -ltn | grep -q '127.0.0.1:5288 '; then echo "  MISSING  the car application is still open: close it first"; echo "FAILED: the car application is still open"; exit 1; fi
-if pgrep -f 'felix-aa-wireless|aa-wireless' >/dev/null; then echo "  MISSING  another aa-wireless bridge is running"; bad=1; fi
+if [ "$MODE" != serve ] && pgrep -f 'felix-aa-wireless|aa-wireless' >/dev/null; then echo "  MISSING  another aa-wireless bridge is running"; bad=1; fi
 echo "  cores online: $(cat /sys/devices/system/cpu/online)"
 
 # ZLink5 sends touch positions inside the visible area
@@ -81,15 +83,30 @@ stats() { while kill -0 $$ 2>/dev/null && [ ! -e run/stop ]; do
   sleep 5; done; }
 OUT0=$(LC_ALL=C pactl info 2>/dev/null | sed -n 's/^Default Sink: //p')
 { [ "$MODE" = car ] || [ -n "$APP" ]; } && export RUST_LOG=info,linauto_compositor=debug
+[ "$MODE" = serve ] && export RUST_LOG=info
 # equalizer: eq/parec filters what the real parec records (without it: no equalizer)
 export LINAUTO_EQ=$D/eq.conf; EQP=$PATH
 [ -f eq/parec ] && chmod +x eq/parec && { timeout 5 eq/parec --version >/dev/null 2>&1 && EQP=$D/eq:$PATH || echo "  equalizer does not start here: left out"; }
+# serve, right after the phone starts: the Android side (graphics, GPS) must be up before
+# the screen of the car can draw with the GPU
+if [ "$MODE" = serve ]; then
+  for i in $(seq 120); do [ "$(getprop sys.boot_completed 2>/dev/null)" = 1 ] && break; sleep 2; done
+  echo "$(date '+%F %T') phone ready (boot_completed=$(getprop sys.boot_completed 2>/dev/null))"
+fi
 PATH=$EQP dbus-run-session -- bin/linauto-session --config run/car.toml > run/car-linauto.log 2>&1 & L=$!
 sleep 2
 kill -0 $L 2>/dev/null || { echo "linauto did not start:"; tail -3 run/car-linauto.log; exit 1; }
 [ -n "$APP" ] || chime >/dev/null 2>&1 &
 [ "$MODE" = car ] && { echo "icmp_ignore=$(cat /proc/sys/net/ipv4/icmp_echo_ignore_all)"; grep -H . /sys/devices/system/cpu/cpu*/core_ctl/{min_cpus,max_cpus,enable} 2>/dev/null; stats; } > run/car-stats.log 2>/dev/null &
 [ "$MODE" = car ] && python3 net-probe.py run/stop > run/car-net.log 2>&1 &
+if [ "$MODE" = serve ]; then       # one car after the other, until the service stops
+  trap 'touch run/stop; pkill -INT -P $L linauto 2>/dev/null' TERM INT
+  echo "$(date '+%F %T') waiting for the car (the bridge: felix-aa-ut)"
+  wait $L; wait $L 2>/dev/null
+  for m in $(pactl list short modules 2>/dev/null | awk '/sink_name=linauto_media/{print $1}'); do pactl unload-module "$m"; done
+  [ -n "$OUT0" ] && [ "$OUT0" != linauto_media ] && pactl set-default-sink "$OUT0" 2>/dev/null
+  echo "$(date '+%F %T') stopped"; exit 0
+fi
 pack() { touch run/stop; # pid $L is dbus-run-session; stops linauto through it
   pkill -INT -P $L linauto 2>/dev/null || kill $L 2>/dev/null
   wait $L 2>/dev/null

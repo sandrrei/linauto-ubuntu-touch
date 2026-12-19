@@ -46,7 +46,7 @@ cd "$P"
 $LINK
 unset QT_QUICK_BACKEND DISPLAY QML_NO_TOUCH_COMPRESSION
 export QT_QPA_PLATFORM=wayland QT_QPA_PLATFORMTHEME= QT_WAYLAND_DISABLE_WINDOWDECORATION=1
-export QT_PLUGIN_PATH=$D/qt/plugins
+export QT_PLUGIN_PATH=$D/qt/plugins:/usr/lib/$A/qt5/plugins
 $GL
 # like lomiri-app-launch: tells the application where its files are
 export APP_DIR=$P XDG_DATA_DIRS=$P/share:$P:\${XDG_DATA_DIRS:-/usr/local/share:/usr/share}

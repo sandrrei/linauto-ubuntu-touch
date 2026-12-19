@@ -153,3 +153,23 @@ D-Bus additions to `org.linauto.Car1`: `ShowPanel`, `ShowKeyboard`, `TypeKey`,
 ## License
 
 GPL-3.0-or-later, the same as linauto. See `LICENSE`.
+
+## Position and closing applications (2026-12-19)
+
+- Applications get `QT_PLUGIN_PATH=<kit>/qt/plugins:/usr/lib/aarch64-linux-gnu/qt5/plugins`
+  (`9-app.sh`): the kit's Wayland plugins come first, the phone's own plugins (position,
+  sensors, multimedia) stay visible. Before, apps such as Pure Maps showed "Position unknown".
+- The menu keeps the GPS on for the whole session (`Speed.qml`, one position a second);
+  `menu.sh` links the phone's position plugins into the menu's plugin folder.
+- Qt does not reconnect when `lomiri-location-service` restarts and reports no error.
+  `panel.py` returns the service's D-Bus owner in `/status` (`lls`); `Speed.qml` asks every
+  10 s and opens a new position session when it changes (log `RADAR location service restarted`).
+  Third-party apps (Pure Maps) must be closed and opened again.
+- Close an application: long press on its icon in the strip (`Tile.qml` `held`,
+  `menu.qml` `closeApp`, `MENU close` in `menu.sh`). Apps are started with `setsid`;
+  closing sends SIGTERM to the process group, SIGKILL after 3 s.
+- With the car radio as GPS source (felix-gpsd), `panel.py` shows the radio's satellites
+  (`/run/felix-gpsd/status`, used/seen) in the home circle when the radio has a fix.
+- `Home.qml` (home screen with the speed circle) and `Speed.qml` (position, speed, speed
+  cameras for the whole session) are now part of the kit; `service/` starts the car session
+  by itself (`linauto-car` user service running `car.sh serve`, see `service/install.sh`).

@@ -1,0 +1,12 @@
+[Unit]
+Description=Android Auto bridge to our Ubuntu Touch application (linauto)
+After=bluetooth.service NetworkManager.service
+Conflicts=felix-aa-wireless.service
+
+[Service]
+ExecStart=/usr/local/bin/felix-aa-ut
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

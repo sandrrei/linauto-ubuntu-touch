@@ -5,6 +5,7 @@ Rectangle {
     property var app
     property bool small: false
     signal tapped()
+    signal held()
     radius: small ? 16 : 22
     color: area.pressed ? Qt.lighter(app.color, 1.4) : app.color
     Image {
@@ -21,5 +22,5 @@ Rectangle {
         color: "white"; font.pixelSize: t.small ? 34 : 32
         text: t.small ? t.app.name.charAt(0) : t.app.name
     }
-    MouseArea { id: area; anchors.fill: parent; onClicked: t.tapped() }
+    MouseArea { id: area; anchors.fill: parent; onClicked: t.tapped(); onPressAndHold: t.held() }
 }

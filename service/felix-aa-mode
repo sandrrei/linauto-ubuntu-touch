@@ -1,0 +1,53 @@
+#!/bin/bash
+# felix: who answers the car's Android Auto, our Ubuntu Touch application or Waydroid.
+# The choice stays after a reboot.
+#
+#   felix-aa-mode ut         our Ubuntu Touch applications (linauto-ubuntu-touch in
+#                            ~/linauto-ut), started by themselves; the default
+#   felix-aa-mode waydroid   Android Auto in Waydroid
+#   felix-aa-mode            which one is on
+#
+# Run it as phablet, not with sudo.
+APP=${LINAUTO_DIR:-$HOME/linauto-ut}
+export PULSE_SERVER=unix:/run/user/$(id -u)/pulse/native
+
+# what is left of a run by hand in the Terminal (car.sh)
+stop_hand() {
+    local p m
+    p=$(cat "$APP/run/bridge.pid" 2>/dev/null)
+    [ -n "$p" ] && grep -aq 'bridge/felix-aa-wireless' "/proc/$p/cmdline" 2>/dev/null && sudo kill -TERM "$p" && sleep 5
+    if ! systemctl --user is-active -q linauto-car && pgrep -x linauto-session >/dev/null; then
+        pkill -INT -x linauto-session; sleep 3; pkill -KILL -x linauto-session
+    fi
+    for m in $(pactl list short modules 2>/dev/null | awk '/sink_name=linauto_media/{print $1}'); do pactl unload-module "$m"; done
+}
+
+case "${1:-status}" in
+    ut)
+        [ -f "$APP/car.sh" ] || {
+            echo "Not installed: $APP/car.sh"
+            echo "Get it from https://github.com/sandrrei/linauto-ubuntu-touch"; exit 1; }
+        sudo -v || exit 1
+        stop_hand
+        sudo systemctl disable --now felix-aa-wireless 2>/dev/null
+        systemctl --user enable --now linauto-car
+        sudo systemctl enable --now felix-aa-ut
+        sleep 2; exec "$0" status
+        ;;
+    waydroid)
+        sudo -v || exit 1
+        sudo systemctl disable --now felix-aa-ut 2>/dev/null
+        systemctl --user disable --now linauto-car 2>/dev/null
+        stop_hand
+        sudo systemctl enable --now felix-aa-wireless
+        sleep 1; exec "$0" status
+        ;;
+    status)
+        if systemctl is-active -q felix-aa-ut; then
+            echo "Android Auto in the car: Ubuntu Touch applications (app: $(systemctl --user is-active linauto-car))"
+        elif systemctl is-active -q felix-aa-wireless; then echo "Android Auto in the car: Waydroid"
+        else echo "Android Auto in the car: nobody (felix-aa-mode ut, or waydroid)"; fi
+        echo "after a reboot: $(systemctl is-enabled -q felix-aa-ut 2>/dev/null && echo 'Ubuntu Touch' || { systemctl is-enabled -q felix-aa-wireless && echo Waydroid || echo nobody; })"
+        ;;
+    *) echo "usage: felix-aa-mode [ut|waydroid|status]"; exit 1 ;;
+esac

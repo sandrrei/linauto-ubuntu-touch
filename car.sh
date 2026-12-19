@@ -3,6 +3,7 @@
 #   bash car.sh            in the PARKED car; Ctrl+C ends and starts the Android Auto bridge again
 #   bash car.sh test       at home, with the simulated radio (no sudo)
 #   bash car.sh install    adds "AA: apps on the radio" to the fx menu
+#   bash car.sh serve      used by the linauto-car service (see service/): waits for the car all the time
 cd "$(dirname "$0")" || exit 1
 D=$PWD; mkdir -p run/apps
 if [ "$1" = install ]; then
@@ -22,23 +23,29 @@ done < menu.txt
 echo ".pragma library
 var apps = [$js];" > run/menu-data.js
 export APP=$D/menu.sh LINAUTO_RAIL=$(python3 -c 'import re;print(round(88*float(re.search(r"var bars = ([0-9.]+)",open("sizes.js").read()).group(1))))') LINAUTO_XKB_LAYOUT=pt
+[ "$1" = serve ] && exec bash 4-car.sh serve
+# the service holds the car's address; stopped during a test or a run by hand, started again after
+SVC=$(systemctl --user is-active linauto-car 2>/dev/null)
+if [ "$SVC" = active ]; then systemctl --user stop linauto-car; trap 'systemctl --user start linauto-car' EXIT; fi
 if [ "$1" = test ]; then
-  # opens the 1st application, home, the 3rd, back to the 1st from the strip
-  export TAPS_APP="--at 8:tap:150,70 --at 22:tap:33,516 --at 26:tap:450,70 --at 38:tap:33,140 --at 44:tap:33,516 --at 50:bye"
+  # opens Radio, home, Music (new home buttons), back to the 1st from the strip
+  export TAPS_APP="--at 8:tap:220,152 --at 22:tap:33,516 --at 26:tap:220,405 --at 38:tap:33,140 --at 44:tap:33,516 --at 50:bye"
   bash 4-car.sh check > run/test.txt 2>&1; grep -aE 'MISSING|Results' run/test.txt
   grep -a '^FAILED: the car' run/test.txt && exit 1
   echo "--- menu"; grep -a '^menu:' run/car-linauto.log | sort | uniq -c
   echo "--- panel"; tail -3 run/panel.log | cut -c1-200; grep -a WEATHER run/car-linauto.log | sort | uniq -c | head -3
   [ -s menu-linauto.conf ] && grep -q '^at=[1-9]' menu-linauto.conf && echo "weather: received" || echo "weather: no data yet (needs a position and network)"
   for f in run/app-*.log; do [ -s "$f" ] && { echo "--- $f"; grep -aviE 'Connections|deprecated' "$f" | tail -4 | cut -c1-200; }; done
-  if grep -aq '^menu: closed' run/car-linauto.log && ! grep -aq '^menu: back to' run/car-linauto.log; then echo "FAILED: do not go to the car, send all of this"
+  grep -aE '\.qml:[0-9]+.*(not unique|unavailable|is not a type|Expected|Unexpected|ReferenceError|TypeError)' run/car-linauto.log | sort | uniq -c | head -5
+  if grep -aqE '(menu|Home|Speed)\.qml:[0-9]+.*(not unique|unavailable|is not a type|Expected|Unexpected)' run/car-linauto.log; then echo "FAILED: the menu does not load, do not go to the car, send all of this"
+  elif grep -aq '^menu: closed' run/car-linauto.log && ! grep -aq '^menu: back to' run/car-linauto.log; then echo "FAILED: do not go to the car, send all of this"
   elif grep -aq '^menu: back to .*true' run/car-linauto.log; then echo "OK: menu and switching work"
   else echo "INCOMPLETE: do not go to the car, send all of this"; fi
   exit
 fi
-WAS=$(systemctl is-active felix-aa-wireless)
+WAS=$(systemctl is-active felix-aa-wireless); WASUT=$(systemctl is-active felix-aa-ut 2>/dev/null)
 trap : INT
-sudo systemctl stop felix-aa-wireless
+sudo systemctl stop felix-aa-wireless felix-aa-ut 2>/dev/null
 # The screen may go off, the phone must not go to sleep: it would cut the connection.
 # Let go when this script ends, however it ends. KEEP_SCREEN=1: screen on as well.
 sudo sh -c 'trap "" INT HUP; echo linauto-car > /sys/power/wake_lock
@@ -52,4 +59,5 @@ while os.getppid() == owner: time.sleep(2)' &
 fi
 bash 4-car.sh
 [ "$WAS" = active ] && sudo systemctl start felix-aa-wireless
+[ "$WASUT" = active ] && sudo systemctl start felix-aa-ut
 echo "Android Auto bridge: $(systemctl is-active felix-aa-wireless)"

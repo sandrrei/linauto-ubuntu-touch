@@ -297,6 +297,69 @@ def calls():
         seen = None
 
 
+def fold_dark():
+    """True when the phone uses the dark theme (System Settings, Background & Appearance)."""
+    for f in ("~/.config/lomiri-ui-toolkit/theme.ini", "~/.config/ubuntu-ui-toolkit/theme.ini"):
+        try:
+            t = open(os.path.expanduser(f)).read()
+            return "Dark" in t
+        except Exception: pass
+    return None
+
+
+def status():
+    """Mobile signal and the phone's theme for the home screen."""
+    out = {"signal": 0, "tech": "", "dark": fold_dark()}
+    try:
+        st = satellites()
+        if st: out.update(sats=st[0] or st[1], satsSeen=st[1])
+    except Exception: pass
+    try: out["lls"] = location_owner()
+    except Exception: pass
+    try:
+        r = radio_gps()
+        if r: out.update(sats=r[0], satsSeen=r[1], satsFrom="radio")
+    except Exception: pass
+    try:
+        for m in modems():
+            n = ofono(m["path"], "org.ofono.NetworkRegistration").GetProperties()
+            out.update(signal=int(n.get("Strength", 0)), tech=str(n.get("Technology", "")), name=m["name"]); break
+    except Exception: pass
+    return out
+
+
+def activity():
+    """Calls and messages per day of this month, for the circle on the home screen."""
+    import sqlite3
+    f = os.path.expanduser("~/.local/share/history-service/history.sqlite")
+    t = time.localtime(); start = time.mktime((t.tm_year, t.tm_mon, 1, 0, 0, 0, 0, 0, -1))
+    days = [{"in": 0, "out": 0, "missed": 0, "sms": 0} for _ in range(31)]
+    unread = 0
+    def day(ts):
+        try: u = calendar.timegm(time.strptime(str(ts)[:19], "%Y-%m-%dT%H:%M:%S")) if "T" in str(ts) else float(ts)
+        except Exception: return None
+        return time.localtime(u).tm_mday - 1 if u >= start else None
+    try:
+        c = sqlite3.connect("file:%s?mode=ro" % f, uri=True, timeout=2)
+        since = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(start))
+        vc = [r[1] for r in c.execute("pragma table_info(voice_events)")]
+        for ts, sender, missed in c.execute("select timestamp, senderId, %s from voice_events where timestamp >= ?" % ("missed" if "missed" in vc else "0"), (since,)):
+            d = day(ts)
+            if d is not None: days[d]["missed" if missed else "out" if sender == "self" else "in"] += 1
+        tc = [r[1] for r in c.execute("pragma table_info(text_events)")]
+        for ts, new in c.execute("select timestamp, %s from text_events where timestamp >= ?" % ("newEvent" if "newEvent" in tc else "0"), (since,)):
+            d = day(ts)
+            if d is not None: days[d]["sms"] += 1
+        if "newEvent" in tc: unread = c.execute("select count(*) from text_events where newEvent = 1").fetchone()[0]
+    except Exception as e:
+        return {"error": str(e)[:80], "days": days[:monthlen(t)], "today": t.tm_mday - 1, "unread": 0}
+    return {"days": days[:monthlen(t)], "today": t.tm_mday - 1, "unread": unread}
+
+
+def monthlen(t):
+    return calendar.monthrange(t.tm_year, t.tm_mon)[1]
+
+
 def call_do(what):
     c = state["call"]
     if not c: return {"ok": False}
@@ -305,6 +368,196 @@ def call_do(what):
         return {"ok": True}
     except Exception as e:
         return {"ok": False, "error": str(e).split(":")[-1].strip()[:80]}
+
+
+# ---- speed cameras: fixed ones and average speed sections from OpenStreetMap (ODbL)
+CAMS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cameras.json")
+cams = {"list": [], "at": 0, "count": 0}
+OVERPASS = ("https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter")
+DIRS = {"N": 0, "NNE": 22, "NE": 45, "ENE": 67, "E": 90, "ESE": 112, "SE": 135, "SSE": 157,
+        "S": 180, "SSW": 202, "SW": 225, "WSW": 247, "W": 270, "WNW": 292, "NW": 315, "NNW": 337}
+
+
+def num(v):
+    m = re.match(r"\s*(\d+)", str(v or ""))
+    return int(m.group(1)) if m else 0
+
+
+def direction(v):
+    v = str(v or "").strip().upper()
+    if v in DIRS: return DIRS[v]
+    m = re.match(r"^(\d+(\.\d+)?)$", v)
+    return round(float(m.group(1))) % 360 if m else -1
+
+
+def cams_parse(data):
+    """Overpass JSON -> [{a: lat, o: lon, m: limit, d: direction or -1, k: fixed|avg|avgend}]"""
+    nodes = {e["id"]: e for e in data.get("elements", []) if e["type"] == "node"}
+    out, seen = [], set()
+    def add(n, m, d, k):
+        if not n or "lat" not in n: return
+        key = (round(n["lat"], 4), round(n["lon"], 4), k)
+        if key in seen: return
+        seen.add(key); out.append({"a": round(n["lat"], 6), "o": round(n["lon"], 6), "m": m, "d": d, "k": k})
+    for e in data.get("elements", []):
+        t = e.get("tags", {})
+        if e["type"] == "node" and t.get("highway") == "speed_camera":
+            add(e, num(t.get("maxspeed")), direction(t.get("direction")), "fixed")
+    for e in data.get("elements", []):
+        t = e.get("tags", {})
+        if e["type"] != "relation" or t.get("type") != "enforcement": continue
+        m = num(t.get("maxspeed"))
+        role = lambda r: [nodes.get(x["ref"]) for x in e.get("members", []) if x["type"] == "node" and x.get("role") == r]
+        if t.get("enforcement") == "average_speed":
+            for n in role("from"): add(n, m, -1, "avg")
+            for n in role("to"): add(n, m, -1, "avgend")
+        elif t.get("enforcement") == "maxspeed":
+            dev = role("device")
+            for n in dev or role("from"):
+                add(n, m or num(n.get("tags", {}).get("maxspeed")) if n else m, direction((n or {}).get("tags", {}).get("direction")), "fixed")
+    return out
+
+
+def cams_load():
+    try:
+        x = json.load(open(CAMS)); cams.update(list=x["list"], at=x["at"], count=len(x["list"]))
+    except Exception: pass
+
+
+def cams_fetch():
+    """Once a week, when there is a network; the file stays for the days without one."""
+    cams_load()
+    while True:
+        if time.time() - cams["at"] > 7 * 86400:
+            q = ('[out:json][timeout:180];area["ISO3166-1"="PT"][admin_level=2]->.a;'
+                 '(node(area.a)[highway=speed_camera];relation(area.a)[type=enforcement][enforcement~"^(maxspeed|average_speed)$"];);'
+                 'out body;>;out body qt;')
+            for url in OVERPASS:
+                try:
+                    r = urllib.request.urlopen(urllib.request.Request(url, data=("data=" + quote(q)).encode(), headers={"User-Agent": "linauto-ubuntu-touch"}), timeout=200)
+                    lst = cams_parse(json.load(r))
+                    if lst:
+                        cams.update(list=lst, at=time.time(), count=len(lst))
+                        json.dump({"at": cams["at"], "list": lst}, open(CAMS + ".new", "w")); os.replace(CAMS + ".new", CAMS)
+                        print(time.strftime("%T"), "speed cameras:", len(lst), flush=True)
+                        break
+                except Exception as e:
+                    print(time.strftime("%T"), "speed cameras:", url, str(e)[:80], flush=True)
+        time.sleep(3600)
+
+
+def cams_near(lat, lon, km=40):
+    import math
+    dla = km / 111.0; dlo = km / (111.0 * max(0.2, math.cos(math.radians(lat))))
+    near = [c for c in cams["list"] if abs(c["a"] - lat) < dla and abs(c["o"] - lon) < dlo]
+    return {"cams": near, "count": cams["count"], "at": cams["at"]}
+
+
+# ---- speed limit of the road where the car is (OpenStreetMap, asked online)
+limits = {"cache": {}}
+
+
+def road_limit(lat, lon, heading):
+    """The maxspeed of the nearest road going the car's way, within 30 m."""
+    import math
+    key = (round(lat, 3), round(lon, 3))
+    ways = limits["cache"].get(key)
+    if ways is None:
+        q = '[out:json][timeout:10];way(around:60,%f,%f)[highway][maxspeed];out tags geom;' % (lat, lon)
+        ways = []
+        for url in OVERPASS:
+            try:
+                r = urllib.request.urlopen(urllib.request.Request(url, data=("data=" + quote(q)).encode(), headers={"User-Agent": "linauto-ubuntu-touch"}), timeout=12)
+                ways = [w for w in json.load(r).get("elements", []) if w.get("geometry")]
+                break
+            except Exception as e:
+                print(time.strftime("%T"), "road limit:", str(e)[:80], flush=True)
+                ways = None
+        if ways is None: return {"limit": 0, "error": "no network"}
+        if len(limits["cache"]) > 300: limits["cache"].clear()
+        limits["cache"][key] = ways
+    kx = math.cos(math.radians(lat)) * 111320; ky = 110540
+    best, bd = None, 30.0
+    for w in ways:
+        g = w["geometry"]; t = w.get("tags", {})
+        for p, q2 in zip(g, g[1:]):
+            ax, ay = (p["lon"] - lon) * kx, (p["lat"] - lat) * ky
+            bx, by = (q2["lon"] - lon) * kx, (q2["lat"] - lat) * ky
+            dx, dy = bx - ax, by - ay; L = dx * dx + dy * dy or 1e-9
+            f = max(0, min(1, -(ax * dx + ay * dy) / L))
+            d = math.hypot(ax + f * dx, ay + f * dy)
+            if heading >= 0:
+                seg = (math.degrees(math.atan2(dx, dy)) + 360) % 360
+                off = abs((seg - heading + 180) % 360 - 180)
+                oneway = t.get("oneway") in ("yes", "1") or t.get("junction") == "roundabout"
+                if off > 50 and (oneway or off < 130): continue      # another road, or the other way of a one-way
+                if off >= 130: m = num(t.get("maxspeed:backward") or t.get("maxspeed"))
+                else: m = num(t.get("maxspeed:forward") or t.get("maxspeed"))
+            else:
+                m = num(t.get("maxspeed"))
+            if d < bd and m: best, bd = m, d
+    return {"limit": best or 0}
+
+
+def radio_gps():
+    """Car radio GPS from felix-gpsd: (in use, visible) when fresh and fixed, or None."""
+    import json
+    f = "/run/felix-gpsd/status"
+    if time.time() - os.path.getmtime(f) > 15: return None
+    s = json.load(open(f))
+    if s.get("radio") != "connected" or not s.get("fix"): return None
+    return int(s.get("used", 0)), int(s.get("seen", 0))
+
+
+def location_owner():
+    """Unique D-Bus name of the location service: it changes when the service restarts."""
+    import dbus
+    d = dbus.SystemBus().get_object("org.freedesktop.DBus", "/org/freedesktop/DBus")
+    for name in ("com.lomiri.location.Service", "com.ubuntu.location.Service"):
+        try: return str(d.GetNameOwner(name, dbus_interface="org.freedesktop.DBus"))
+        except Exception: continue
+    return ""
+
+
+def satellites():
+    """Satellites from the Ubuntu Touch location service: (in use, visible), or None."""
+    import dbus
+    for name in ("com.lomiri.location.Service", "com.ubuntu.location.Service"):
+        path = "/" + name.replace(".", "/")
+        try:
+            o = dbus.SystemBus().get_object(name, path)
+            v = o.Get(name, "VisibleSpaceVehicles", dbus_interface="org.freedesktop.DBus.Properties")
+        except Exception:
+            continue
+        items = list(v.values()) if hasattr(v, "values") else list(v)
+        used = 0
+        for it in items:
+            flags = [x for x in (it if isinstance(it, (list, tuple, dbus.Struct)) else []) if isinstance(x, dbus.Boolean)]
+            if flags and flags[-1]: used += 1
+        if not satellites.logged:
+            satellites.logged = True; print(time.strftime("%T"), "satellites:", repr(v)[:300], flush=True)
+        return used, len(items)
+    return None
+satellites.logged = False
+
+
+def beep(n=1, hi=False):
+    """Short beeps to the car (the default output while the car is connected)."""
+    import math, struct, wave
+    f = os.path.join(os.path.dirname(CAMS), "run", "beep-%d-%d.wav" % (n, hi))
+    if not os.path.exists(f):
+        rate, tone, gap = 22050, 1480 if hi else 990, 0.09
+        frames = b""
+        for i in range(n):
+            for k in range(int(rate * 0.13)):
+                env = min(1, k / 200, (int(rate * 0.13) - k) / 200)
+                frames += struct.pack("<h", int(12000 * env * math.sin(2 * math.pi * tone * k / rate)))
+            frames += b"\0\0" * int(rate * gap)
+        with wave.open(f, "wb") as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate); w.writeframes(frames)
+    try: subprocess.Popen(["paplay", f], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as e: return {"ok": False, "error": str(e)[:80]}
+    return {"ok": True}
 
 
 class H(BaseHTTPRequestHandler):
@@ -326,6 +579,11 @@ class H(BaseHTTPRequestHandler):
         elif what == "own": return self.reply(200, own())
         elif what == "calls": return self.reply(200, recent_calls())
         elif what == "call": return self.reply(200, call(q.get("n", ""), q.get("m", "")))
+        elif what == "status": return self.reply(200, status())
+        elif what == "activity": return self.reply(200, activity())
+        elif what == "cameras": return self.reply(200, cams_near(float(q["lat"]), float(q["lon"])))
+        elif what == "limit": return self.reply(200, road_limit(float(q["lat"]), float(q["lon"]), float(q.get("h", -1))))
+        elif what == "beep": return self.reply(200, beep(int(q.get("n", 1)), "hi" in q))
         elif what in ("answer", "hangup"): return self.reply(200, call_do(what))
         elif what == "eq": return self.reply(200, sound(json.loads(q["j"]) if "j" in q else None))
         elif what == "kb":
@@ -422,5 +680,6 @@ os.write(fd, ("http://127.0.0.1:%d/%s" % (s.server_port, KEY)).encode()); os.clo
 threading.Thread(target=watch, daemon=True).start()
 threading.Thread(target=songs, daemon=True).start()
 threading.Thread(target=calls, daemon=True).start()
+threading.Thread(target=cams_fetch, daemon=True).start()
 if len(sys.argv) > 2: threading.Thread(target=touches, daemon=True).start()
 s.serve_forever()

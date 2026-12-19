@@ -1,0 +1,11 @@
+[Unit]
+Description=Our Ubuntu Touch applications on the car radio (waits for the car)
+After=pulseaudio.service
+
+[Service]
+ExecStart=/bin/bash %h/linauto-ut/car.sh serve
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

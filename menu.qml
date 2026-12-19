@@ -20,6 +20,7 @@ Window {
     property bool tucked: false
     readonly property bool panel: store.panel && !tucked
     property bool full: false      // what plays, on the whole screen
+    property bool appsPage: false  // all applications (the old home screen)
     property bool tuning: false    // equalizer
     function tune() {              // it is drawn in the home window
         if (inApp) { starting = ""; inApp = false; keys = false; tucked = false; console.log("MENU keyboard 0"); console.log("MENU home") }
@@ -94,20 +95,33 @@ Window {
         tell("do?c=" + encodeURIComponent("play:" + key))
     }
     function openKey(k) { for (var i = 0; i < Data.apps.length; i++) if (Data.apps[i].key === k) { go(i); return } }
+    function closeApp(i) {         // long press on an open application in the strip: closes it
+        var a = Data.apps[i]
+        console.log("MENU close " + a.key)
+        var front = w.inApp && w.open[0] === i
+        open = open.filter(function (x) { return x !== i })
+        if (front) { starting = ""; inApp = false; keys = false; tucked = false; console.log("MENU keyboard 0"); console.log("MENU home") }
+    }
     function go(i) {
         var a = Data.apps[i]
         console.log("MENU open " + a.key)
         open = [i].concat(open.filter(function (x) { return x !== i })).slice(0, 5)
         full = false; tuning = false
-        tucked = false; keys = false; inApp = true; console.log("MENU keyboard 0")
+        tucked = false; keys = false; inApp = true; appsPage = false; peek = false; console.log("MENU keyboard 0")
         starting = a.name; wait.restart()
     }
     function showKeys(on) { keys = on; console.log("MENU keyboard " + (on ? Math.round(board.height * Size.keyboard) : 0)) }
     Timer { interval: 5000; running: true; repeat: true; onTriggered: w.now = new Date() }
     Timer { id: wait; interval: 9000; onTriggered: w.starting = "" }
 
-    Rectangle {                    // strip, always visible
-        id: rail
+    // the strip hides on the home screen; a swipe from the left edge brings it for a while
+    property bool peek: false
+    readonly property bool railAway: !w.inApp && !w.appsPage && !w.peek
+    Timer { id: peekOff; interval: 6000; onTriggered: w.peek = false }
+    Rectangle {                    // strip
+        id: rail; z: 3
+        x: w.railAway ? -w.railWidth - 4 : 0
+        Behavior on x { NumberAnimation { duration: 180 } }
         width: 88; height: parent.height / Size.bars; color: "#1b2026"
         scale: Size.bars; transformOrigin: Item.TopLeft
         Text { anchors.horizontalCenter: parent.horizontalCenter; y: 14; color: "white"; font.pixelSize: 26; text: Qt.formatTime(w.now, "hh:mm") }
@@ -115,7 +129,7 @@ Window {
             anchors.horizontalCenter: parent.horizontalCenter; y: 64; spacing: 14
             Repeater {
                 model: w.open
-                Tile { width: 72; height: 72; app: Data.apps[modelData]; small: true; onTapped: w.go(modelData) }
+                Tile { width: 72; height: 72; app: Data.apps[modelData]; small: true; onTapped: w.go(modelData); onHeld: w.closeApp(modelData) }
             }
         }
         Rectangle {                // keyboard, only with an application open
@@ -139,11 +153,36 @@ Window {
             anchors.horizontalCenter: parent.horizontalCenter; anchors.bottom: parent.bottom; anchors.bottomMargin: 12
             Grid { anchors.centerIn: parent; columns: 3; spacing: 6; Repeater { model: 9; Rectangle { width: 9; height: 9; radius: 5; color: "white" } } }
             MouseArea { id: home; anchors.fill: parent; onClicked: { if (!w.inApp) { w.full = false; w.tuning = false }
+                if (!w.inApp) w.appsPage = false
                 w.starting = ""; w.tucked = false; w.keys = false; w.inApp = false; console.log("MENU home") } }
         }
     }
+    MouseArea {                    // the left edge on the home screen: swipe right for the strip
+        z: 4; visible: w.railAway; x: 0; width: 26; height: parent.height; property real sx: 0
+        onPressed: sx = mouse.x
+        onPositionChanged: if (mouse.x - sx > 20) { w.peek = true; peekOff.restart() }
+    }
+    Loader {                       // position, speed, speed cameras: for the whole car session
+        id: gpsL; source: "Speed.qml"
+        onLoaded: { item.link = Data.link; item.radarOn = Qt.binding(function () { return homeView.radarOn }) }
+    }
+    Home {
+        id: homeView
+        gps: gpsL.item
+        visible: !w.inApp && !w.appsPage
+        x: 0; width: parent.width; height: parent.height
+        canBack: w.open.length > 0
+        onBack: w.go(w.open[0])
+        onGoHome: w.peek = false
+        apps: Data.apps; n: w.playing; link: Data.link
+        onOpen: w.openKey(key)
+        onOrder: w.tell("do?c=" + c)
+        onSound: w.tune()
+        onShowApps: w.appsPage = true
+    }
     Grid {
         id: grid
+        visible: w.appsPage
         x: w.railWidth + 20; y: 20; scale: Size.menu; transformOrigin: Item.TopLeft
         columns: Math.max(2, Math.floor((w.width - w.railWidth - w.panelWidth - 20) / Size.menu / 300)); spacing: 24
         Repeater {
@@ -161,8 +200,21 @@ Window {
         visible: w.panelWidth > 0
         x: parent.width - w.panelWidth; width: 300; height: parent.height / Size.bars
         scale: Size.bars; transformOrigin: Item.TopLeft
-        Weather { x: 10; y: 10; width: 280; height: 276; onTapped: w.openKey("weather") }
+        Weather { visible: w.inApp || w.appsPage; x: 10; y: 10; width: 280; height: 276; onTapped: w.openKey("weather") }
+        Rectangle {                // speed camera ahead, next to an application
+            readonly property var a: homeView.alert
+            visible: (w.inApp || w.appsPage) && a !== null; x: 10; y: 10; width: 280; height: 276; radius: 18
+            color: a && a.over ? "#7a1a20" : "#1c2228"; border.color: "#e0303a"; border.width: 3
+            Rectangle { visible: parent.a && parent.a.max > 0; width: 110; height: 110; radius: 55; anchors.horizontalCenter: parent.horizontalCenter; y: 22
+                color: "white"; border.color: "#e0303a"; border.width: 12
+                Text { anchors.centerIn: parent; color: "#111"; font.pixelSize: 46; font.bold: true; text: parent.parent.a ? parent.parent.a.max : "" } }
+            Text { anchors.horizontalCenter: parent.horizontalCenter; y: 142; color: "white"; font.pixelSize: 48; font.bold: true; text: parent.a ? parent.a.dist + " m" : "" }
+            Text { anchors.horizontalCenter: parent.horizontalCenter; y: 204; color: "#c9d1d8"; font.pixelSize: 20
+                text: !parent.a ? "" : parent.a.kind === "avg" ? "average speed starts" : parent.a.kind === "avgend" ? "average speed ends" : "speed camera" }
+            Text { anchors.horizontalCenter: parent.horizontalCenter; y: 240; color: "#8a949e"; font.pixelSize: 12; text: "© OpenStreetMap" }
+        }
         NowPlaying {
+            visible: w.inApp || w.appsPage
             x: 10; y: 296; width: 280; height: parent.height - 306
             n: w.playing
             openers: Data.apps.filter(function (a) { return a.key === "radio" || a.key === "music" })
