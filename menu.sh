@@ -14,7 +14,10 @@ pkill -u "$(id -u)" -f "panel.py run/panel.url"; rm -f run/panel.url; python3 pa
 for i in $(seq 30); do [ -s run/panel.url ] && break; sleep 0.1; done
 export PANEL=$(cat run/panel.url 2>/dev/null)
 sed -i '/^var link = /d' run/menu-data.js; echo "var link = \"$PANEL\";" >> run/menu-data.js
-trap 'for p in "${PID[@]}"; do kill -- "-$p" 2>/dev/null || kill "$p" 2>/dev/null; done' EXIT
+# media-hub plays on by itself when the application that started a stream is gone: pause it
+hubpause() { DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus timeout 4 gdbus call --session --dest org.mpris.MediaPlayer2.MediaHub \
+    --object-path /org/mpris/MediaPlayer2 --method org.mpris.MediaPlayer2.Player.Pause >/dev/null 2>&1; }
+trap 'for p in "${PID[@]}"; do kill -- "-$p" 2>/dev/null || kill "$p" 2>/dev/null; done; hubpause' EXIT
 while read -r a b c _rest; do
   case "$a $b" in
     "MENU home") car ShowHome >/dev/null ;;
@@ -33,6 +36,7 @@ while read -r a b c _rest; do
         kill -TERM -- "-$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null
         for i in $(seq 10); do kill -0 "$p" 2>/dev/null || break; sleep 0.3; done
         kill -0 "$p" 2>/dev/null && { kill -KILL -- "-$p" 2>/dev/null || kill -KILL "$p" 2>/dev/null; }
+        case "$c" in radio|music) hubpause ;; esac
         echo "menu: closed $c (pid $p)"
       else echo "menu: $c was not open"; fi
       unset "PID[$c]" ;;

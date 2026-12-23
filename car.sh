@@ -28,6 +28,7 @@ export APP=$D/menu.sh LINAUTO_RAIL=$(python3 -c 'import re;print(round(88*float(
 SVC=$(systemctl --user is-active linauto-car 2>/dev/null)
 if [ "$SVC" = active ]; then systemctl --user stop linauto-car; trap 'systemctl --user start linauto-car' EXIT; fi
 if [ "$1" = test ]; then
+  export MENU_ARGS="${MENU_ARGS:+$MENU_ARGS }nowelcome"   # no welcome page over the buttons the test taps
   # opens Radio, home, Music (new home buttons), back to the 1st from the strip
   export TAPS_APP="--at 8:tap:220,152 --at 22:tap:33,516 --at 26:tap:220,405 --at 38:tap:33,140 --at 44:tap:33,516 --at 50:bye"
   bash 4-car.sh check > run/test.txt 2>&1; grep -aE 'MISSING|Results' run/test.txt

@@ -127,6 +127,10 @@ and the sound passes as before.
 - Covers: the title of the song is sent to [Deezer](https://developers.deezer.com)'s public search.
   While a station plays, its title is asked every 20 s.
 - Weather: [Open-Meteo](https://open-meteo.com), with the position rounded to 0.1 degree (about 10 km).
+- Speed limits: while the car moves, the roads of the area around it (a tile of about 2 km) are asked from public
+  [Overpass](https://wiki.openstreetmap.org/wiki/Overpass_API) servers, so these learn roughly where the car is:
+  private.coffee, overpass-api.de, maps.mail.ru, kumi.systems, the next one only when one fails. The answers stay
+  30 days in `run/limits/`. Speed cameras come from the same servers. Data © OpenStreetMap contributors (ODbL).
 - `results-*.tar.gz`, `car-*.tar.gz` and `run/` hold a recording of the car connection: identity
   of the car and the phone, network names and possibly the position. **Do not publish them**, also
   not in an issue.
@@ -173,3 +177,17 @@ GPL-3.0-or-later, the same as linauto. See `LICENSE`.
 - `Home.qml` (home screen with the speed circle) and `Speed.qml` (position, speed, speed
   cameras for the whole session) are now part of the kit; `service/` starts the car session
   by itself (`linauto-car` user service running `car.sh serve`, see `service/install.sh`).
+
+## Radio, next turn, speed limits and help (2026-12-19)
+
+- The menu and its applications keep running between car connections. The station that played last starts by itself
+  with the car (`autoplay=false` in `radios-linauto.conf` turns it off) and connects again by itself after 5 to 30 s
+  when the network was gone.
+- When the car goes away, the sound is paused, so it does not go on from the phone's speaker. media-hub plays on even
+  when the application that started the stream is closed, so `panel.py` and `menu.sh` pause it over MPRIS.
+- While Pure Maps navigates, the home circle shows the next turn (`/nav` in `panel.py`, over Pure Maps' D-Bus
+  navigator), with the speed and the road's limit under it. A tap opens Pure Maps.
+- Speed limit of the road from OpenStreetMap, next to the speed. Two beeps above the limit can be turned on in the
+  settings (off at first). A grey sign is an estimate from the type of road, used when the map has no limit; it never
+  beeps. **The estimates are Portugal's general limits, also when you drive in another country.**
+- Help and About, in the settings of the home screen. Help opens by itself at the first start.

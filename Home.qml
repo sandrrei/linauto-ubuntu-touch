@@ -20,7 +20,7 @@ Rectangle {
     readonly property bool radarOn: cfg.radar
     readonly property var alert: gps && gps.alert && cfg.radar ? gps.alert : null
 
-    Settings { id: cfg; fileName: "menu-linauto.conf"; category: "home"; property string circle: "auto"; property string theme: "fold"; property string slots: ""; property bool radar: true }
+    Settings { id: cfg; fileName: "menu-linauto.conf"; category: "home"; property string circle: "auto"; property string theme: "fold"; property string slots: ""; property bool radar: true; property bool welcomed: false; property bool limitBeep: false }
     Settings { id: wx; fileName: "menu-linauto.conf"; category: "weather"; property string last: "" }
     readonly property var weather: { try { return JSON.parse(wx.last).current } catch (e) { return null } }
     property date now: new Date()
@@ -47,7 +47,22 @@ Rectangle {
     property int turn: 0
     Timer { interval: 12000; running: h.visible && cfg.circle === "auto"; repeat: true; onTriggered: h.turn++ }
     readonly property var turning: n && n.playing ? [0, 1, 2] : [0, 1]
-    readonly property int shown: alert ? 4 : cfg.circle !== "auto" ? view : driving ? 3 : turning[turn % turning.length]   // 4: speed camera ahead
+    readonly property int shown: alert ? 4 : nav ? 5 : cfg.circle !== "auto" ? view : driving ? 3 : turning[turn % turning.length]   // 4: speed camera ahead, 5: next turn of Pure Maps
+
+    // ---- over the speed limit of the road: two high beeps, again every 15 s (off by default; not near a speed camera, its own warning beeps)
+    Timer { id: overBeep; property double last: 0; interval: 1000; repeat: true; running: cfg.limitBeep && h.gps !== null
+        onTriggered: { if (!h.gps.over || h.alert || h.gps.limitEstimated) { last = 0; return }
+            if (Date.now() - last < 15000) return
+            last = Date.now(); h.gps.beep(2, true) } }
+
+    // ---- next turn while Pure Maps navigates (its D-Bus navigator, through panel.py)
+    property var nav: null
+    Timer { interval: 1000; running: h.visible && h.link !== ""; repeat: true; triggeredOnStart: true
+        onTriggered: { var x = new XMLHttpRequest()
+            x.onreadystatechange = function () { if (x.readyState !== XMLHttpRequest.DONE) return
+                var r = null; try { r = JSON.parse(x.responseText) } catch (e) {}
+                h.nav = r && r.icon !== undefined ? r : null }
+            x.open("GET", h.link + "/nav"); x.send() } }
     readonly property string songKey: n ? (n.song || n.title || "") : ""
     function pick(i) { view = (i + views.length) % views.length; if (cfg.circle !== "auto") cfg.circle = views[view] }
 
@@ -86,6 +101,45 @@ Rectangle {
     function slotKey(i) { return chosen[i] || firstKeys[i] }
     function label(k) { var a = app(k); return k === "pure-maps" ? "Maps" : a ? a.name : k }
     property int picking: -1
+    property string info: ""       // "help" or "about": page over the home screen
+    Component.onCompleted: if (!cfg.welcomed && Qt.application.arguments.indexOf("nowelcome") < 0) info = "help"      // first start: how it works (not in car.sh test)
+    readonly property string helpText: "<b>Home screen</b><br>"
+        + "Tap a big button to open its application. Long press a button to choose which application goes there. "
+        + "<b>Apps</b> shows all of them.<br><br>"
+        + "<b>The strip on the left</b><br>"
+        + "It shows the open applications: tap one to go back to it, <b>long press one to close it</b>. "
+        + "On the home screen it hides: swipe right from the left edge to bring it back. "
+        + "Below: keyboard (with an application open), side panel, and home.<br><br>"
+        + "<b>Side panel</b><br>"
+        + "Weather on top, what plays below. A touch on the map hides it; the panel button brings it back.<br><br>"
+        + "<b>Circle</b><br>"
+        + "Tap it to change what it shows: calls and messages, clock, music, speed. "
+        + "In <i>Auto</i> it shows the speed while driving. Settings: \u2699 \u2192 Circle.<br><br>"
+        + "<b>Music and radio</b><br>"
+        + "At the bottom: tap the title to pause or play, \u2039 \u203a for the previous or next station or song. "
+        + "The station that played last starts by itself with the car, and connects again by itself when the network comes back.<br><br>"
+        + "<b>Navigation</b><br>"
+        + "While Pure Maps navigates, the circle shows the next turn and its distance; tap the circle to open the map.<br><br>"
+        + "<b>Speed limit</b><br>"
+        + "When the road's limit is known (OpenStreetMap), it shows next to your speed, which turns red above the limit. "
+        + "Two beeps when you go over it: \u2699 \u2192 Speed limit \u2192 Beep (off at first). "
+        + "A grey sign is an estimate from the type of road (motorway 120, expressway 100, residential street 50), used when the map has no limit: it never beeps.<br><br>"
+        + "<b>Speed cameras</b><br>"
+        + "Warnings from OpenStreetMap data, on or off in \u2699. They need the position (GPS).<br><br>"
+        + "<b>Position</b><br>"
+        + "From the phone, or from the car radio when it shares its GPS (on the phone: fx \u2192 GPS).<br><br>"
+        + "<b>Calls</b><br>"
+        + "Incoming calls show on the car screen; the Phone application has your contacts and recent calls."
+    readonly property string aboutText: "<b>linauto for Ubuntu Touch</b><br>"
+        + "Android Auto from an Ubuntu Touch phone, without Android: the applications of the phone on the car's screen.<br><br>"
+        + "A port of <b>linauto</b> by masterxq (github.com/masterxq/linauto) by Sandro Rei, built with the help of AI.<br>"
+        + "Code: github.com/sandrrei/linauto-ubuntu-touch<br><br>"
+        + "<b>License</b><br>GPL-3.0-or-later, like linauto.<br><br>"
+        + "<b>Data</b><br>"
+        + "Radio stations: Radio Browser (radio-browser.info) and the stations' own servers.<br>"
+        + "Weather: Open-Meteo (open-meteo.com), position rounded to about 10 km.<br>"
+        + "Speed cameras and speed limits: \u00a9 OpenStreetMap contributors (ODbL).<br><br>"
+        + "Tested on a Google Pixel Fold with a car radio running ZLink5 (AC8227L)."
     function choose(i, k) { var c = []; for (var j = 0; j < 4; j++) c.push(slotKey(j)); c[i] = k; cfg.slots = JSON.stringify(c); picking = -1 }
     readonly property int d: Math.min(height - 180, width * 0.38)           // circle
 
@@ -158,7 +212,7 @@ Rectangle {
         Rectangle { anchors.fill: parent; radius: width / 2; color: h.card; border.color: h.line; border.width: 2 }
         Canvas {                   // ring with marks; the coloured part: seconds, or the speed
             id: ring; anchors.fill: parent
-            property real part: h.shown === 4 ? Math.max(0.02, 1 - h.alert.dist / (h.alert.reach || 1000)) : h.shown === 3 ? Math.min(1, (h.gps ? Math.max(0, h.gps.kmh) : 0) / 180) : h.shown === 0 ? 0 : h.now.getSeconds() / 60
+            property real part: h.shown === 5 ? Math.max(0.02, (h.nav.progress || 0) / 100) : h.shown === 4 ? Math.max(0.02, 1 - h.alert.dist / (h.alert.reach || 1000)) : h.shown === 3 ? Math.min(1, (h.gps ? Math.max(0, h.gps.kmh) : 0) / 180) : h.shown === 0 ? 0 : h.now.getSeconds() / 60
             onPartChanged: requestPaint()
             property color hot: (h.alert && h.alert.over) || (h.shown === 3 && h.gps && h.gps.over) ? "#e0303a" : h.accent; onHotChanged: requestPaint()
             Connections { target: h; function onDayChanged() { ring.requestPaint() } }
@@ -221,7 +275,7 @@ Rectangle {
             Rectangle {            // the limit of this road (OpenStreetMap), when known
                 visible: h.gps && h.gps.limit > 0; width: parent.width * 0.17; height: width; radius: width / 2
                 anchors.horizontalCenter: parent.horizontalCenter; y: parent.height * 0.13
-                color: "white"; border.color: "#e0303a"; border.width: width * 0.12
+                color: "white"; border.color: h.gps && h.gps.limitEstimated ? "#9aa3ab" : "#e0303a"; border.width: width * 0.12
                 Text { anchors.centerIn: parent; color: "#111"; font.pixelSize: parent.width * 0.42; font.bold: true; text: h.gps ? h.gps.limit : "" } }
             Text { anchors.centerIn: parent; anchors.verticalCenterOffset: -2; color: h.gps && h.gps.over ? "#e0303a" : h.ink; font.pixelSize: 96; font.bold: true
                 text: h.gps && h.gps.kmh >= 0 ? Math.round(h.gps.kmh) : "–" }
@@ -246,11 +300,36 @@ Rectangle {
                 text: h.gps && h.gps.kmh >= 0 ? Math.round(h.gps.kmh) + " km/h" : "" }
             Text { anchors.horizontalCenter: parent.horizontalCenter; y: parent.height * 0.84; color: h.line; font.pixelSize: 12; text: "© OpenStreetMap" }
         }
+        // next turn (Pure Maps)
+        Item { anchors.fill: parent; visible: h.shown === 5
+            readonly property var v: h.nav || ({})
+            Rectangle { id: turnBox; width: parent.width * 0.3; height: width; radius: 18; color: "#1c2228"
+                anchors.horizontalCenter: parent.horizontalCenter; y: parent.height * 0.12
+                Image { id: turnIcon; anchors.fill: parent; anchors.margins: parent.width * 0.1; fillMode: Image.PreserveAspectFit; smooth: true
+                    sourceSize.width: 200; sourceSize.height: 200; source: parent.parent.v.iconUrl || "" }
+                Text { visible: turnIcon.status !== Image.Ready && (parent.parent.v.icon || "") !== ""; anchors.centerIn: parent; color: "white"; font.pixelSize: parent.width * 0.4; font.bold: true
+                    text: { var i = parent.parent.v.icon || ""; return /left/.test(i) ? "\u2190" : /right/.test(i) ? "\u2192" : /arrive/.test(i) ? "\u2691" : /round/.test(i) ? "\u21bb" : "\u2191" } } }
+            Text { anchors.horizontalCenter: parent.horizontalCenter; y: parent.height * 0.44; color: h.ink; font.pixelSize: parent.height * 0.15; font.bold: true
+                text: (parent.v.manDist && parent.v.manDist !== "-" ? parent.v.manDist : "") + (parent.v.roundaboutExit > 0 ? "  \u00b7  exit " + parent.v.roundaboutExit : "") }
+            Text { anchors.horizontalCenter: parent.horizontalCenter; y: parent.height * 0.62; width: parent.width * 0.7; horizontalAlignment: Text.AlignHCenter; elide: Text.ElideRight
+                color: h.ink; font.pixelSize: 21; text: parent.v.street || parent.v.narrative || "" }
+            Text { anchors.horizontalCenter: parent.horizontalCenter; y: parent.height * 0.72; color: h.soft; font.pixelSize: 18
+                text: (parent.v.destDist && parent.v.destDist !== "-" ? parent.v.destDist : "") + (parent.v.destEta && parent.v.destEta !== "-" ? "  \u00b7  " + parent.v.destEta : "") }
+            Row { anchors.horizontalCenter: parent.horizontalCenter; y: parent.height * 0.79; spacing: 12
+                visible: h.gps !== null && h.gps.fix
+                Rectangle {        // the limit of this road (OpenStreetMap), when known
+                    visible: h.gps && h.gps.limit > 0; width: 44; height: 44; radius: 22; anchors.verticalCenter: parent.verticalCenter
+                    color: "white"; border.color: h.gps && h.gps.limitEstimated ? "#9aa3ab" : "#e0303a"; border.width: 5
+                    Text { anchors.centerIn: parent; color: "#111"; font.pixelSize: 18; font.bold: true; text: h.gps ? h.gps.limit : "" } }
+                Text { anchors.verticalCenter: parent.verticalCenter; color: h.gps && h.gps.over ? "#e0303a" : h.ink; font.pixelSize: 28; font.bold: true
+                    text: h.gps && h.gps.kmh >= 0 ? Math.round(h.gps.kmh) + " km/h" : "" } }
+        }
         MouseArea {                // swipe: another view; tap on the music: its application
             anchors.fill: parent; property real sx: 0
             onPressed: sx = mouse.x
             onReleased: { var dx = mouse.x - sx
                 if (h.shown === 4) return
+                if (h.shown === 5) { h.open("pure-maps"); return }
                 if (Math.abs(dx) > 40) { if (cfg.circle === "auto") cfg.circle = h.views[h.shown]; h.pick(h.views.indexOf(cfg.circle) + (dx < 0 ? 1 : -1)) }
                 else if (h.shown === 2 && h.n) h.open(h.n.app)
                 else if (h.shown === 0) h.fact = (h.fact + 1) % h.facts.length }
@@ -313,6 +392,12 @@ Rectangle {
                     Rectangle { width: 150; height: 52; radius: 14; color: cfg.radar === modelData[0] ? h.accent : h.bg
                         Text { anchors.centerIn: parent; color: cfg.radar === modelData[0] ? "white" : h.ink; font.pixelSize: 20; text: modelData[1] }
                         MouseArea { anchors.fill: parent; onClicked: cfg.radar = modelData[0] } } } }
+            Text { color: h.ink; font.pixelSize: 22; font.bold: true; text: "Speed limit" }
+            Flow { width: 320; spacing: 8
+                Repeater { model: [[true, "Beep"], [false, "Off"]]
+                    Rectangle { width: 150; height: 52; radius: 14; color: cfg.limitBeep === modelData[0] ? h.accent : h.bg
+                        Text { anchors.centerIn: parent; color: cfg.limitBeep === modelData[0] ? "white" : h.ink; font.pixelSize: 20; text: modelData[1] }
+                        MouseArea { anchors.fill: parent; onClicked: cfg.limitBeep = modelData[0] } } } }
             Text { color: h.ink; font.pixelSize: 22; font.bold: true; text: "Light" }
             Flow { width: 320; spacing: 8
                 Repeater { model: [["fold", "Like the phone"], ["auto", "By the time"], ["light", "Light"], ["dark", "Dark"]]
@@ -320,6 +405,29 @@ Rectangle {
                         Text { anchors.centerIn: parent; color: cfg.theme === modelData[0] ? "white" : h.ink; font.pixelSize: 20; text: modelData[1] }
                         MouseArea { anchors.fill: parent; onClicked: cfg.theme = modelData[0] } } } }
         }
+        Column { spacing: 8
+            Text { color: h.ink; font.pixelSize: 22; font.bold: true; text: "Info" }
+            Repeater { model: [["help", "Help"], ["about", "About"]]
+                Rectangle { width: 150; height: 52; radius: 14; color: im.pressed ? h.accent : h.bg
+                    Text { anchors.centerIn: parent; color: h.ink; font.pixelSize: 20; text: modelData[1] }
+                    MouseArea { id: im; anchors.fill: parent; onClicked: { menu.visible = false; h.info = modelData[0] } } } }
+        }
+        }
+    }
+    // help and about
+    Rectangle {
+        visible: h.info !== ""; z: 7; anchors.fill: parent; color: "#99000000"
+        MouseArea { anchors.fill: parent }
+        Rectangle { anchors.centerIn: parent; width: parent.width * 0.8; height: parent.height - 40; radius: 20; color: h.card; border.color: h.line
+            Text { x: 24; y: 18; color: h.ink; font.pixelSize: 26; font.bold: true
+                text: h.info === "about" ? "About" : cfg.welcomed ? "Help" : "Welcome: how it works" }
+            Rectangle { anchors { right: parent.right; rightMargin: 14; top: parent.top; topMargin: 10 } width: 110; height: 52; radius: 14; color: cm.pressed ? h.accent : h.bg
+                Text { anchors.centerIn: parent; color: h.ink; font.pixelSize: 20; text: "Close" }
+                MouseArea { id: cm; anchors.fill: parent; onClicked: { cfg.welcomed = true; h.info = "" } } }
+            Flickable { id: infoView; x: 24; y: 76; width: parent.width - 48; height: parent.height - 92; contentHeight: infoText.height; clip: true
+                Text { id: infoText; width: parent.width; wrapMode: Text.WordWrap; textFormat: Text.StyledText; color: h.ink; font.pixelSize: 20; lineHeight: 1.15
+                    text: h.info === "about" ? h.aboutText : h.helpText } }
+            Connections { target: h; function onInfoChanged() { infoView.contentY = 0 } }
         }
     }
     // long press on a button: which application goes there

@@ -18,6 +18,7 @@ Item {
     property int camsTotal: -1     // all of the country; -1: not asked yet
     property var alert: null       // {dist, max, kind, over}
     property int limit: 0          // speed limit of the road (OpenStreetMap), 0: unknown
+    property bool limitEstimated: false   // the limit comes from the road type, not from a maxspeed of the map
     readonly property bool over: limit > 0 && kmh > limit + 3
     property int sats: -1          // satellites in use, -1: unknown (panel.py /status)
     property real limitLat: 999
@@ -95,7 +96,7 @@ Item {
         if (!fix || kmh < 5) return
         if (Date.now() - limitAt < 15000 && dist(limitLat, limitLon, lat, lon) < 150) return
         limitAt = Date.now(); limitLat = lat; limitLon = lon
-        get("/limit?lat=" + lat.toFixed(5) + "&lon=" + lon.toFixed(5) + "&h=" + Math.round(heading), function (r) { sp.limit = r.limit || 0 })
+        get("/limit?lat=" + lat.toFixed(5) + "&lon=" + lon.toFixed(5) + "&h=" + Math.round(heading), function (r) { sp.limit = r.limit || 0; sp.limitEstimated = !!r.estimated })
     }
     Timer { interval: 10000; running: sp.on; repeat: true; triggeredOnStart: true; onTriggered: sp.get("/status", function (r) { sp.sats = r.sats === undefined ? -1 : r.sats; sp.service(r.lls || "") }) }
 
@@ -120,6 +121,7 @@ Item {
     // new library): the source lives in a Loader and a new one opens a new session.
     property double lastNews: Date.now()   // last message of the position service (ms)
     property int renews: 0
+    property int posCount: 0
     property double lastRenew: 0
     // Qt gives no error when lomiri-location-service restarts: panel.py tells us its D-Bus owner
     property string lls: ""
@@ -132,6 +134,8 @@ Item {
         PositionSource {
             active: sp.on; updateInterval: 1000
             onPositionChanged: { var p = position; sp.lastNews = Date.now()
+                // delay check: age of the fix when it reaches us, and its speed (every 5th position)
+                if (++sp.posCount % 5 === 0 && p.timestamp) console.log("SPEEDAGE " + (Date.now() - p.timestamp.getTime()) + " ms " + (p.speedValid ? Math.round(p.speed * 3.6) : -1) + " km/h")
                 sp.update(p.latitudeValid && p.longitudeValid && (!p.horizontalAccuracyValid || p.horizontalAccuracy < 100),
                           p.coordinate.latitude, p.coordinate.longitude, p.speedValid ? Math.max(0, p.speed * 3.6) : -1,
                           p.directionValid ? p.direction : -1) }

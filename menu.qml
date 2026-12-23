@@ -58,10 +58,11 @@ Window {
     readonly property int railWidth: Math.round(88 * Size.bars)
     property int kb: -1
     Settings { id: store; fileName: "menu-linauto.conf"; property bool panel: true }
-    Settings { id: radio; fileName: "radios-linauto.conf"; property string favourites: "" }     // only read
+    Settings { id: radio; fileName: "radios-linauto.conf"; property string favourites: ""; property string lastKey: ""; property bool autoplay: true }     // only read
     Component.onCompleted: {
         console.log("MENU panel " + panelWidth); listen(0)
         try { if (radio.favourites) stations = JSON.parse(radio.favourites) } catch (e) {}
+        if (radio.autoplay && radio.lastKey) autoplay.start(); else console.log("AUTOPLAY off: " + (radio.autoplay ? "no station played yet" : "autoplay=false"))
     }
     function tell(what) { var x = new XMLHttpRequest(); x.open("GET", Data.link + "/" + what); x.send() }
     function listen(v) {           // panel.py answers when there is news
@@ -76,11 +77,13 @@ Window {
             if (w.touch >= 0 && s.touch !== w.touch && w.inApp && !w.keys && Data.apps[w.open[0]].wide) w.tucked = true
             w.touch = s.touch
             if (w.kb >= 0 && s.kb !== w.kb && w.inApp) w.showKeys(true)
+            // a new car connection: the menu kept running, the sound may have stopped with the car
+            if (s.car !== undefined) { if (again.car >= 0 && s.car !== again.car && radio.autoplay) autoplay.restart(); again.car = s.car }
             w.kb = s.kb; again.v = s.v; again.restart()
         }
         x.open("GET", Data.link + "/state?v=" + v); x.send()
     }
-    Timer { id: again; property int v: 0; property string list: ""; interval: v ? 30 : 3000; onTriggered: w.listen(v) }
+    Timer { id: again; property int v: 0; property int car: -1; property string list: ""; interval: v ? 30 : 3000; onTriggered: w.listen(v) }
     function togglePanel() {
         if (keys) { showKeys(false); tucked = false; store.panel = true }
         else if (!panel) { store.panel = true; tucked = false }
@@ -113,6 +116,16 @@ Window {
     function showKeys(on) { keys = on; console.log("MENU keyboard " + (on ? Math.round(board.height * Size.keyboard) : 0)) }
     Timer { interval: 5000; running: true; repeat: true; onTriggered: w.now = new Date() }
     Timer { id: wait; interval: 9000; onTriggered: w.starting = "" }
+    // the station that played last starts by itself with the car (autoplay=false in radios-linauto.conf: off)
+    Timer { id: autoplay; interval: 4000; onTriggered: {
+        if (w.call) { console.log("AUTOPLAY skipped: call"); return }
+        // media-hub also reports the radio's stream as "music": only the Music application opened in this session counts as music
+        var p = w.playing, music = w.open.some(function (i) { return Data.apps[i].key === "music" })
+        if (p && p.app !== "radio" && music) { console.log("AUTOPLAY skipped: music " + (p.playing ? "playing" : "played last")); return }
+        var k = p && p.app === "radio" && p.key ? p.key : radio.lastKey
+        if (!k) { console.log("AUTOPLAY skipped: no station played yet"); return }
+        // also when the radio says it plays: after a new car connection its old stream may go nowhere, a new one finds the car
+        console.log("AUTOPLAY " + k + (p && p.app === "radio" && p.playing ? " (new stream)" : "")); w.playStation(k) } }
 
     // the strip hides on the home screen; a swipe from the left edge brings it for a while
     property bool peek: false

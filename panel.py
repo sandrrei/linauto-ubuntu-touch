@@ -8,7 +8,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 KEY = secrets.token_urlsafe(16)
 cv = threading.Condition()
-state = {"v": 1, "kb": 0, "touch": 0, "radio": None, "player": None, "stations": None, "song": None, "call": None}
+state = {"v": 1, "kb": 0, "touch": 0, "car": 0, "radio": None, "player": None, "stations": None, "song": None, "call": None}
 cmds = []            # orders for the radio application: (time, order)
 served = 0           # how many of them it has
 polls = [0, 0.0]     # radio application: requests waiting, time of the last one
@@ -373,7 +373,10 @@ def call_do(what):
 # ---- speed cameras: fixed ones and average speed sections from OpenStreetMap (ODbL)
 CAMS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cameras.json")
 cams = {"list": [], "at": 0, "count": 0}
-OVERPASS = ("https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter")
+# public Overpass servers, the one that answered best first (2026-12-19: overpass-api.de timed out,
+# kumi.systems answered with "osm3s_osm_base: No such file or directory")
+OVERPASS = ("https://overpass.private.coffee/api/interpreter", "https://overpass-api.de/api/interpreter",
+            "https://maps.mail.ru/osm/tools/overpass/api/interpreter", "https://overpass.kumi.systems/api/interpreter")
 DIRS = {"N": 0, "NNE": 22, "NE": 45, "ENE": 67, "E": 90, "ESE": 112, "SE": 135, "SSE": 157,
         "S": 180, "SSW": 202, "SW": 225, "WSW": 247, "W": 270, "WNW": 292, "NW": 315, "NNW": 337}
 
@@ -454,30 +457,63 @@ def cams_near(lat, lon, km=40):
 
 
 # ---- speed limit of the road where the car is (OpenStreetMap, asked online)
-limits = {"cache": {}}
+limits = {"cache": {}, "failed": {}, "next": 0}
+TILE = 0.02          # about 2.2 x 1.7 km: one Overpass request per tile, kept on disk for 30 days
+
+
+def limit_tile(lat, lon):
+    """Roads with a maxspeed of one tile (cached in run/limits/), or None while Overpass fails."""
+    import math
+    t = (math.floor(lat / TILE), math.floor(lon / TILE))
+    if t in limits["cache"]: return limits["cache"][t]
+    d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "run", "limits"); f = os.path.join(d, "%d_%d.json" % t)
+    try:
+        x = json.load(open(f))
+        if x.get("v") == 2 and time.time() - x["t"] < 30 * 86400:      # v2: all roads, with their type
+            limits["cache"][t] = x["ways"]; return x["ways"]
+    except Exception: pass
+    # one failed tile is not asked again for 60 s, and no server more than once every 3 s
+    if time.time() - limits["failed"].get(t, 0) < 60 or time.time() < limits["next"]: return None
+    s, w = t[0] * TILE - 0.001, t[1] * TILE - 0.001
+    q = ('[out:json][timeout:60];way(%f,%f,%f,%f)[highway~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street)(_link)?$"];'
+         'out tags geom;' % (s, w, s + TILE + 0.002, w + TILE + 0.002))
+    for url in OVERPASS:
+        if time.time() < limits.setdefault("bad", {}).get(url, 0): continue      # failed a moment ago: not again for 5 min
+        limits["next"] = time.time() + 3
+        try:
+            r = urllib.request.urlopen(urllib.request.Request(url, data=("data=" + quote(q)).encode(), headers={"User-Agent": "linauto-ubuntu-touch"}), timeout=70)
+            body = r.read()
+            try: data = json.loads(body)
+            except ValueError: raise ValueError("not JSON: " + re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", body.decode(errors="replace"))).strip()[-120:])
+            ways = [{"tags": {k: v for k, v in e.get("tags", {}).items() if k.startswith(("maxspeed", "oneway", "junction", "highway"))},
+                     "geometry": [{"lat": round(p["lat"], 6), "lon": round(p["lon"], 6)} for p in e["geometry"]]}
+                    for e in data.get("elements", []) if e.get("geometry")]
+        except Exception as e:
+            limits["bad"][url] = time.time() + 300
+            print(time.strftime("%T"), "road limit:", url.split("/")[2], str(e)[:160], flush=True); continue
+        os.makedirs(d, exist_ok=True)
+        tmp = f + ".tmp"; json.dump({"v": 2, "t": time.time(), "ways": ways}, open(tmp, "w")); os.replace(tmp, f)
+        if len(limits["cache"]) > 40: limits["cache"].clear()
+        limits["cache"][t] = ways; limits["failed"].pop(t, None)
+        print(time.strftime("%T"), "road limit: tile", t, len(ways), "roads", flush=True)
+        return ways
+    limits["failed"][t] = time.time()
+    return None
+
+
+# general limits in Portugal (Código da Estrada) when a road has no maxspeed in OpenStreetMap,
+# only for road types whose limit does not depend on being inside a town
+PT_LIMITS = {"motorway": 120, "motorway_link": 120, "trunk": 100, "trunk_link": 100, "residential": 50, "living_street": 20}
 
 
 def road_limit(lat, lon, heading):
-    """The maxspeed of the nearest road going the car's way, within 30 m."""
+    """The maxspeed of the nearest road going the car's way, within 30 m; "estimated" when
+    it comes from the road type and not from a maxspeed of the map."""
     import math
-    key = (round(lat, 3), round(lon, 3))
-    ways = limits["cache"].get(key)
-    if ways is None:
-        q = '[out:json][timeout:10];way(around:60,%f,%f)[highway][maxspeed];out tags geom;' % (lat, lon)
-        ways = []
-        for url in OVERPASS:
-            try:
-                r = urllib.request.urlopen(urllib.request.Request(url, data=("data=" + quote(q)).encode(), headers={"User-Agent": "linauto-ubuntu-touch"}), timeout=12)
-                ways = [w for w in json.load(r).get("elements", []) if w.get("geometry")]
-                break
-            except Exception as e:
-                print(time.strftime("%T"), "road limit:", str(e)[:80], flush=True)
-                ways = None
-        if ways is None: return {"limit": 0, "error": "no network"}
-        if len(limits["cache"]) > 300: limits["cache"].clear()
-        limits["cache"][key] = ways
+    ways = limit_tile(lat, lon)
+    if ways is None: return {"limit": 0, "error": "no data"}
     kx = math.cos(math.radians(lat)) * 111320; ky = 110540
-    best, bd = None, 30.0
+    best, bd, back = None, 30.0, False
     for w in ways:
         g = w["geometry"]; t = w.get("tags", {})
         for p, q2 in zip(g, g[1:]):
@@ -486,17 +522,20 @@ def road_limit(lat, lon, heading):
             dx, dy = bx - ax, by - ay; L = dx * dx + dy * dy or 1e-9
             f = max(0, min(1, -(ax * dx + ay * dy) / L))
             d = math.hypot(ax + f * dx, ay + f * dy)
+            if d >= bd: continue
+            b = False
             if heading >= 0:
                 seg = (math.degrees(math.atan2(dx, dy)) + 360) % 360
                 off = abs((seg - heading + 180) % 360 - 180)
                 oneway = t.get("oneway") in ("yes", "1") or t.get("junction") == "roundabout"
                 if off > 50 and (oneway or off < 130): continue      # another road, or the other way of a one-way
-                if off >= 130: m = num(t.get("maxspeed:backward") or t.get("maxspeed"))
-                else: m = num(t.get("maxspeed:forward") or t.get("maxspeed"))
-            else:
-                m = num(t.get("maxspeed"))
-            if d < bd and m: best, bd = m, d
-    return {"limit": best or 0}
+                b = off >= 130
+            best, bd, back = t, d, b
+    if best is None: return {"limit": 0}
+    m = num(best.get("maxspeed:backward" if back else "maxspeed:forward") or best.get("maxspeed"))
+    if m: return {"limit": m}
+    e = PT_LIMITS.get(best.get("highway", ""))
+    return {"limit": e, "estimated": True} if e else {"limit": 0}
 
 
 def radio_gps():
@@ -507,6 +546,75 @@ def radio_gps():
     s = json.load(open(f))
     if s.get("radio") != "connected" or not s.get("fix"): return None
     return int(s.get("used", 0)), int(s.get("seen", 0))
+
+
+# ---- next turn of Pure Maps while it navigates (its D-Bus "navigator", on the phone's bus)
+NAV = {"bus": None, "icons": None}
+def nav_icons():
+    """Folder and name pattern of Pure Maps' turn icons, found once (None: not found)."""
+    import glob
+    if NAV["icons"] is None:
+        NAV["icons"] = ""
+        for root in ("/opt/click.ubuntu.com", "/usr/share", "/usr/local/share", os.path.expanduser("~/.local/share")):
+            hits = glob.glob(root + "/**/turn-right*.svg", recursive=True)
+            hits = [h for h in hits if "pure" in h.lower() and "navigation" in h.lower()] or [h for h in hits if "pure" in h.lower()]
+            if hits:
+                d, f = os.path.split(sorted(hits, key=len)[0]); NAV["icons"] = (d, f.replace("turn-right", "{}", 1)); break
+    return NAV["icons"] or None
+
+
+def nav():
+    """What Pure Maps shows for the next turn while it navigates, or {}."""
+    import dbus
+    try:
+        if NAV["bus"] is None: NAV["bus"] = bus()
+        o = NAV["bus"].get_object("io.github.rinigus.PureMaps", "/io/github/rinigus/PureMaps/navigator")
+        p = o.GetAll("io.github.rinigus.PureMaps.navigator", dbus_interface="org.freedesktop.DBus.Properties")
+    except dbus.exceptions.DBusException as e:
+        if "ServiceUnknown" not in (e.get_dbus_name() or ""): NAV["bus"] = None
+        return {}
+    except Exception:
+        NAV["bus"] = None; return {}
+    if not (p.get("running") and p.get("hasRoute")): return {}
+    out = {}
+    for k in ("icon", "manDist", "manTime", "narrative", "street", "destDist", "destEta", "destTime", "progress", "roundaboutExit"):
+        v = p.get(k)
+        if v is None: continue
+        out[k] = int(v) if isinstance(v, (dbus.Int32, dbus.Int64, dbus.UInt32)) else str(v)
+    ic = nav_icons()
+    if ic and out.get("icon"):
+        f = os.path.join(ic[0], ic[1].format(out["icon"]))
+        if os.path.exists(f): out["iconUrl"] = "file://" + f
+    return out
+
+
+def car_connections():
+    """Counts the car connections of linauto_session (its log): the menu and its
+    applications keep running between them, so the menu learns of a new one here."""
+    f = os.path.join(os.path.dirname(os.path.abspath(__file__)), "run", "car-linauto.log")
+    fh, pos = None, 0
+    while True:
+        try:
+            if fh is None:
+                fh = open(f, "rb"); fh.seek(0, 2); pos = fh.tell()
+            if os.path.getsize(f) < pos: fh.close(); fh = open(f, "rb"); pos = 0     # a new log
+            line = fh.readline()
+            if not line: time.sleep(1); continue
+            pos = fh.tell()
+            if b"linauto_session] car connected" in line:
+                print(time.strftime("%T"), "car connected", flush=True); change(car=state["car"] + 1)
+            elif b"linauto_session] session ended" in line:
+                # the car is gone (ignition off, radio restarted): the sound would go on from the
+                # phone's speaker, so pause what plays; it starts again with the next connection
+                n = now()
+                if n and n.get("playing"):
+                    print(time.strftime("%T"), "car gone: pausing", n.get("app"), flush=True)
+                    if n.get("app") == "radio":
+                        with cv: cmds.append((time.time(), "pause")); cv.notify_all()
+                    # media-hub itself too: it plays on even when the application is gone
+                    threading.Thread(target=hub_pause, daemon=True).start()
+        except OSError:
+            fh = None; time.sleep(5)
 
 
 def location_owner():
@@ -570,7 +678,7 @@ class H(BaseHTTPRequestHandler):
         if what == "state":            # waits until there is news
             with cv:
                 cv.wait_for(lambda: state["v"] != v, 20)
-                return self.reply(200, {"v": state["v"], "kb": state["kb"], "touch": state["touch"], "now": now(), "stations": state["stations"], "call": state["call"]})
+                return self.reply(200, {"v": state["v"], "kb": state["kb"], "touch": state["touch"], "car": state["car"], "now": now(), "stations": state["stations"], "call": state["call"]})
         if what == "radio":            # the radio application tells what plays
             x = json.loads(q["j"]); change(radio=dict(x, app="radio") if x else None)
         elif what == "probe":
@@ -580,6 +688,7 @@ class H(BaseHTTPRequestHandler):
         elif what == "calls": return self.reply(200, recent_calls())
         elif what == "call": return self.reply(200, call(q.get("n", ""), q.get("m", "")))
         elif what == "status": return self.reply(200, status())
+        elif what == "nav": return self.reply(200, nav())
         elif what == "activity": return self.reply(200, activity())
         elif what == "cameras": return self.reply(200, cams_near(float(q["lat"]), float(q["lon"])))
         elif what == "limit": return self.reply(200, road_limit(float(q["lat"]), float(q["lon"]), float(q.get("h", -1))))
@@ -627,6 +736,14 @@ def players(b):
 
 
 current = [None]
+def hub_pause():
+    """Pauses media-hub on the phone's bus (MPRIS), whoever started the stream."""
+    import dbus
+    time.sleep(1)
+    try: dbus.Interface(bus().get_object("org.mpris.MediaPlayer2.MediaHub", "/org/mpris/MediaPlayer2", introspect=False), P + ".Player").Pause(timeout=4)
+    except Exception as e: print("media-hub pause failed:", e, flush=True)
+
+
 def order(c):
     import dbus
     try:
@@ -678,6 +795,7 @@ s = ThreadingHTTPServer(("127.0.0.1", 0), H); s.daemon_threads = True
 f = sys.argv[1]; fd = os.open(f + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 os.write(fd, ("http://127.0.0.1:%d/%s" % (s.server_port, KEY)).encode()); os.close(fd); os.replace(f + ".new", f)
 threading.Thread(target=watch, daemon=True).start()
+threading.Thread(target=car_connections, daemon=True).start()
 threading.Thread(target=songs, daemon=True).start()
 threading.Thread(target=calls, daemon=True).start()
 threading.Thread(target=cams_fetch, daemon=True).start()

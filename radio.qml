@@ -25,12 +25,14 @@ Window {
     property var current: null
     property int attempt: 0
     property string note: ""
+    property bool keep: false      // the user wants sound: try again by itself until stopped
+    property int fails: 0          // rounds of all addresses without sound, for the pause between them
     readonly property bool live: player !== null && player.live
     readonly property var hosts: Qt.application.arguments.filter(function (a) { return a.indexOf("api=") === 0 }).map(function (a) { return a.slice(4) })
         .concat(["https://de1.api.radio-browser.info", "https://de2.api.radio-browser.info", "https://all.api.radio-browser.info"])
 
     Settings { id: store; fileName: "radios-linauto.conf"; property string favourites: ""; property string directory: ""
-        property string known: ""; property int extras: 0
+        property string known: ""; property int extras: 0; property string lastKey: ""; property bool autoplay: true
         property string country: ""; property string countryName: ""; property string countries: ""; property double updated: 0 }
     readonly property string country: store.country
     property bool home: country === "PT"      // the first favourites above are Portuguese
@@ -239,7 +241,7 @@ Window {
         return r.filter(function (u) { return !hls(u) }).concat(r.filter(hls))
     }
     function play(s) {
-        current = s; attempt = 0; restarts = 0; asked = Date.now(); drop(); stopTimers(); note = "Connecting…"
+        current = s; attempt = 0; restarts = 0; keep = true; comeback.stop(); asked = Date.now(); drop(); stopTimers(); note = "Connecting…"
         var all = addresses(s), g = good[s.key]
         if (g && !(hls(g) && !hls(all[0])) && all.indexOf(g) >= 0) { order = [g].concat(all.filter(function (u) { return u !== g })); begin(); return }
         if (all.length < 2 && !/\.(pls|m3u)(\?|$)/i.test(all[0])) { order = all; begin(); return }
@@ -285,13 +287,19 @@ Window {
     property int restarts: 0
     function stopTimers() { patience.stop(); retry.stop(); opening.stop(); if (probe.cancel) probe.cancel(); if (ahead.cancel) { ahead.cancel(); warm.interval = 5000; warm.restart() } }
     function begin() {
-        if (attempt >= order.length) { note = "No answer. Check the network or try again."; drop(); console.log("RADIO failed", current.name); return }
+        if (attempt >= order.length) {
+            drop(); console.log("RADIO failed", current.name)
+            // while driving the network comes back: try again by itself, more slowly each round
+            if (keep) { fails++; comeback.interval = Math.min(30000, 5000 * fails); note = "No network, trying again in " + Math.round(comeback.interval / 1000) + " s"; comeback.restart() }
+            else note = "No answer. Check the network or try again."
+            return
+        }
         note = "Connecting…"; console.log("RADIO trying", current.name, order[attempt], Date.now() - asked, "ms")
         // lets go of the previous address before opening the new one
         retry.stop(); opening.interval = player ? 200 : 30; drop(); opening.url = order[attempt]; opening.restart(); patience.interval = 10000; patience.restart()
     }
     function next() { patience.stop(); if (current) { attempt++; begin() } }
-    function quiet() { stopTimers(); drop(); current = null; note = "" }
+    function quiet() { stopTimers(); drop(); keep = false; fails = 0; comeback.stop(); current = null; note = "" }
     function step(d) {             // next or previous favourite
         if (!favs.length) return
         var i = -1; for (var k = 0; k < favs.length; k++) if (current && favs[k].key === current.key) i = k
@@ -317,7 +325,7 @@ Window {
             if (x.readyState !== XMLHttpRequest.DONE) return
             var r; try { r = JSON.parse(x.responseText) } catch (e) { hear.v = -1; hear.interval = 3000; hear.restart(); return }
             r.c.forEach(function (c) { console.log("RADIO order", c)
-                if (c.indexOf("play:") === 0) { var t = w.favs.concat(w.all, w.mine).filter(function (s) { return s.key === c.slice(5) })[0]; if (t) w.play(t) } else if (c === "pause") w.quiet(); else if (c === "play") { if (!w.current && w.last) w.play(w.last) } else if (c === "next") w.step(1); else if (c === "prev") w.step(-1) })
+                if (c.indexOf("play:") === 0) { var t = w.favs.concat(w.all, w.mine).filter(function (s) { return s.key === c.slice(5) })[0]; if (t) w.play(t); else { pend.key = c.slice(5); pend.n = 0; pend.restart() } } else if (c === "pause") w.quiet(); else if (c === "play") { if (!w.current && w.last) w.play(w.last) } else if (c === "next") w.step(1); else if (c === "prev") w.step(-1) })
             hear.v = r.v; hear.interval = 30; hear.restart()
         }
         x.open("GET", link + "/cmd?v=" + v); x.send()
@@ -370,7 +378,8 @@ Window {
             function started() { if (w.player !== this || live || position <= 300) return
                 live = true; patience.stop(); w.note = "Live"
                 console.log("RADIO playing", station, "after", Date.now() - w.asked, "ms")
-                if (w.current) w.remember(w.current.key, w.order[w.attempt]) }
+                if (w.current) { w.remember(w.current.key, w.order[w.attempt]); store.lastKey = w.current.key }
+                w.fails = 0 }
         }
     }
     function drop() { var p = player; player = null; if (p) { p.stop(); p.destroy(500) } }
@@ -396,6 +405,11 @@ Window {
             }
         } }
     Timer { id: retry; interval: 300; onTriggered: w.next() }
+    Timer { id: comeback; interval: 5000; onTriggered: if (w.keep && w.current) { console.log("RADIO trying again", w.current.name, "round", w.fails); w.play(w.current) } }
+    // an order for a station that is not loaded yet (own list, directory): waits for it up to 30 s
+    Timer { id: pend; property string key; property int n: 0; interval: 2000; repeat: true
+        onTriggered: { var t = w.favs.concat(w.all, w.mine).filter(function (s) { return s.key === pend.key })[0]
+            if (t) { stop(); w.play(t) } else if (++n > 15) { stop(); console.log("RADIO station not found", key) } } }
     Timer { id: patience; interval: 10000; onTriggered: { console.log("RADIO timeout", w.player ? "buffer " + w.player.bufferProgress + " playback " + w.player.playbackState + " status " + w.player.status : ""); w.next() } }
     Component.onCompleted: {
         try { if (store.directory) all = JSON.parse(store.directory) } catch (e) {}
