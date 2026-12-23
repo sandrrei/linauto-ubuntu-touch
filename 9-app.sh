@@ -17,7 +17,8 @@ if [ "$1" = radio ]; then   # our own radio application, without .desktop
 elif [ "$1" = phone ]; then   # our own phone screen
   F=phone-linauto.desktop; E="qmlscene \${PANEL:+panel=\$PANEL} $D/phone.qml"; P=$D; printf "icon: %s\n" "$D/phone.svg"
 else
-F=$(desktops | while read -r f; do basename "$f" .desktop | grep -qi -- "$1" && echo "$f" && break; done)
+# a name that starts with the word wins: LibreMaps' file is called libremaps.juujbyg_pure-maps_...
+F=$(for p in "^$1" "$1"; do desktops | while read -r f; do basename "$f" .desktop | grep -qi -- "$p" && echo "$f" && break; done; done | head -1)
 [ -n "$F" ] || { echo "no application with \"$1\". See: bash 9-app.sh list"; exit 1; }
 E=$(sed -n 's/^Exec=//p' "$F" | head -1 | sed -E 's/%[a-zA-Z]//g; s/^(\S*\/)?aa-exec(-click)?( -p \S+| -x)* (-- )?//')
 P=$(sed -n 's/^Path=//p' "$F" | head -1); [ -d "$P" ] || P=$HOME

@@ -549,7 +549,19 @@ def radio_gps():
 
 
 # ---- next turn of Pure Maps while it navigates (its D-Bus "navigator", on the phone's bus)
-NAV = {"bus": None, "icons": None}
+NAV = {"bus": None, "icons": None, "owner": None, "app": "pure-maps"}
+def nav_app(b):
+    """Which application navigates: LibreMaps is a fork of Pure Maps with the same D-Bus name."""
+    owner = str(b.get_name_owner("io.github.rinigus.PureMaps"))
+    if owner != NAV["owner"]:
+        pid = int(b.call_blocking("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetConnectionUnixProcessID", "s", (owner,)))
+        try: env = open("/proc/%d/environ" % pid, "rb").read().split(b"\0")
+        except OSError: env = []
+        libre = any(e.startswith(b"APP_ID=libremaps") for e in env)
+        NAV["owner"], NAV["app"] = owner, "libremaps" if libre else "pure-maps"
+    return NAV["app"]
+
+
 def nav_icons():
     """Folder and name pattern of Pure Maps' turn icons, found once (None: not found)."""
     import glob
@@ -581,6 +593,8 @@ def nav():
         v = p.get(k)
         if v is None: continue
         out[k] = int(v) if isinstance(v, (dbus.Int32, dbus.Int64, dbus.UInt32)) else str(v)
+    try: out["app"] = nav_app(NAV["bus"])
+    except Exception: out["app"] = "pure-maps"
     ic = nav_icons()
     if ic and out.get("icon"):
         f = os.path.join(ic[0], ic[1].format(out["icon"]))

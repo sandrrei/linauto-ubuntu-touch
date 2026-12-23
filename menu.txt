@@ -7,4 +7,5 @@ radio|Radio|#e95420
 calculator|Calculator|#3b7dd8
 clock|Clock|#5e2750
 weather|Weather|#2c9ab7
-pure-maps|Maps|#2e8b57|wide
+pure-maps|Pure Maps|#2e8b57|wide
+libremaps|LibreMaps|#1f7a8c|wide

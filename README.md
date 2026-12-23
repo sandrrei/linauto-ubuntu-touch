@@ -191,3 +191,11 @@ GPL-3.0-or-later, the same as linauto. See `LICENSE`.
   settings (off at first). A grey sign is an estimate from the type of road, used when the map has no limit; it never
   beeps. **The estimates are Portugal's general limits, also when you drive in another country.**
 - Help and About, in the settings of the home screen. Help opens by itself at the first start.
+
+## LibreMaps (2026-12-23)
+
+- [LibreMaps](https://open-store.io/app/libremaps.juujbyg), a fork of Pure Maps, is in the menu next to it. A long press
+  on a button of the home screen chooses which one goes there. `9-app.sh` now prefers an application whose name starts
+  with the word: before, "pure-maps" opened LibreMaps as soon as both were installed.
+- A tap on the next turn opens the one that navigates (`nav_app` in `panel.py`).
+- LibreMaps has its own speed camera warnings: with linauto's on, you may get both.

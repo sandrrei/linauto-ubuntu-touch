@@ -119,7 +119,7 @@ Rectangle {
         + "At the bottom: tap the title to pause or play, \u2039 \u203a for the previous or next station or song. "
         + "The station that played last starts by itself with the car, and connects again by itself when the network comes back.<br><br>"
         + "<b>Navigation</b><br>"
-        + "While Pure Maps navigates, the circle shows the next turn and its distance; tap the circle to open the map.<br><br>"
+        + "While Pure Maps or LibreMaps navigates, the circle shows the next turn and its distance; tap the circle to open the map.<br><br>"
         + "<b>Speed limit</b><br>"
         + "When the road's limit is known (OpenStreetMap), it shows next to your speed, which turns red above the limit. "
         + "Two beeps when you go over it: \u2699 \u2192 Speed limit \u2192 Beep (off at first). "
@@ -329,7 +329,7 @@ Rectangle {
             onPressed: sx = mouse.x
             onReleased: { var dx = mouse.x - sx
                 if (h.shown === 4) return
-                if (h.shown === 5) { h.open("pure-maps"); return }
+                if (h.shown === 5) { h.open(h.nav.app || "pure-maps"); return }
                 if (Math.abs(dx) > 40) { if (cfg.circle === "auto") cfg.circle = h.views[h.shown]; h.pick(h.views.indexOf(cfg.circle) + (dx < 0 ? 1 : -1)) }
                 else if (h.shown === 2 && h.n) h.open(h.n.app)
                 else if (h.shown === 0) h.fact = (h.fact + 1) % h.facts.length }
